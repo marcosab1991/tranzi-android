@@ -1,0 +1,12 @@
+Tranzi muestra el transporte público en un mapa, con próximas llegadas en tiempo real: EMT, Metrovalencia y MetroBus en Valencia, TRAM d'Alacant en Alicante y TMB (autobús y metro) en Barcelona.
+
+Funciones:
+• Mapa principal con paradas de autobús y estaciones de metro/tranvía de las ciudades cubiertas.
+• Busca una parada, lugar o dirección (OpenStreetMap) y calcula cómo llegar, con la ruta dibujada en el mapa en los colores oficiales de cada línea.
+• Enrutado local sin conexión en Valencia, a partir de los datos GTFS oficiales de EMT València y Metrovalencia; los datos de rutas se actualizan solos cuando hay una versión nueva.
+• Próximas llegadas en tiempo real y paradas favoritas guardadas en el dispositivo.
+• Widget de pantalla de inicio con las próximas llegadas de tus paradas favoritas.
+
+Sin cuenta, sin publicidad y sin rastreadores. La ubicación solo se usa en el dispositivo para centrar el mapa y calcular rutas desde donde estás.
+
+Nota: las llegadas en tiempo real dependen del servicio tranzi.of-ab.eu y de los datos de cada operador; la planificación de rutas funciona con los datos descargados en el dispositivo.

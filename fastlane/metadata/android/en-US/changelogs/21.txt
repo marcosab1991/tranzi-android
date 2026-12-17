@@ -1,0 +1,1 @@
+Routing data now downloads and updates itself (with integrity checks) without reinstalling the app; Favourites shows the installed data version. Closer street-level zoom.

@@ -1,0 +1,12 @@
+Tranzi shows public transport on a map, with real-time next arrivals: EMT, Metrovalencia and MetroBus in Valencia, TRAM d'Alacant in Alicante, and TMB (bus and metro) in Barcelona.
+
+Features:
+• Main map with bus stops and metro/tram stations in the covered cities.
+• Search for a stop, place or address (OpenStreetMap) and get directions, with the route drawn on the map in each line's official colours.
+• Offline on-device routing in Valencia, from the official EMT València and Metrovalencia GTFS data; routing data updates itself when a new version is published.
+• Real-time next arrivals and favourite stops stored on the device.
+• Home-screen widget with the next arrivals at your favourite stops.
+
+No account, no ads and no trackers. Location is only used on the device to centre the map and plan routes from where you are.
+
+Note: real-time arrivals depend on the tranzi.of-ab.eu service and on each operator's data; route planning works with the data downloaded to the device.

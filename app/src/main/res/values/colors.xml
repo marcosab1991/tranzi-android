@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_background">#0F172A</color>
+    <!-- Cristal de la PWA: rgba(15,23,42,0.92) sobre el fondo de inicio -->
+    <color name="widget_background">#EB0F172A</color>
+    <color name="widget_border">#1AFFFFFF</color>
+    <color name="widget_row">#14FFFFFF</color>
+    <color name="widget_text">#F8FAFC</color>
+    <color name="widget_text_secondary">#94A3B8</color>
+    <color name="widget_accent">#3B82F6</color>
+    <color name="widget_eta">#10B981</color>
+    <color name="widget_chip_bus_text">#FCA5A5</color>
+    <color name="widget_chip_metro_text">#93C5FD</color>
+    <color name="widget_chip_tram_text">#FDBA74</color>
+    <color name="widget_chip_metrobus_text">#FFB81C</color>
+    <color name="widget_dot_bus">#EF4444</color>
+    <color name="widget_dot_metro">#3B82F6</color>
+    <color name="widget_dot_tram">#F97316</color>
+    <color name="widget_dot_metrobus">#FFB81C</color>
+    <color name="w2_text">#F8FAFC</color>
+    <color name="w2_text_secondary">#94A3B8</color>
+    <color name="w2_accent">#3B82F6</color>
+    <color name="w2_eta">#10B981</color>
+    <color name="w2_chip_bus_text">#FCA5A5</color>
+</resources>

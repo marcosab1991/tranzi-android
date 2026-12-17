@@ -1,0 +1,1 @@
+Address search now biases to the covered area nearest to you (Valencia, Alicante or Barcelona), and the location button also centres outside Valencia.

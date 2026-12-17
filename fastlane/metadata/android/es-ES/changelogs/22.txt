@@ -1,0 +1,1 @@
+El buscador de direcciones se sesga ahora a la zona cubierta más próxima a donde estás (Valencia, Alicante o Barcelona), y el botón de ubicación centra también fuera de Valencia.

@@ -1,0 +1,1 @@
+Los datos de rutas ahora se descargan y actualizan solos (con verificación de integridad) sin reinstalar la app; en Favoritos se ve la versión de datos instalada. Zoom cercano al nivel de calle.

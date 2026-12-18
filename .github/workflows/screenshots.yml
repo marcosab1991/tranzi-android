@@ -84,15 +84,13 @@ jobs:
           # Buscar una parada de metro y abrir su tarjeta de llegadas
           tap_text "Buscar destino" 10
           sleep 2
-          adb shell input text Universitats
+          adb shell input text Xativa
           sleep 6
           dump_ui search
-          tap_text "Facultat de Magisteri" 15
+          tap_text "^Xàtiva$" 15 || tap_text "Xàtiva" 5
           wait_text "Cómo llegar" 30
           adb shell input keyevent 111
-          sleep 8
-          tap_text "Ver llegadas" 5 || true
-          sleep 20
+          sleep 15
           shot 2
           # Marcar favorita (parada genérica) para la captura de Favoritos
           tap_text "^☆$" 5 || true

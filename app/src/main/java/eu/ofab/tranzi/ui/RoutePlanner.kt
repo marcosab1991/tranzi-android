@@ -57,6 +57,7 @@ import eu.ofab.tranzi.routing.Raptor
 import eu.ofab.tranzi.routing.RouteGeometry
 import eu.ofab.tranzi.routing.RoutingData
 import eu.ofab.tranzi.routing.RoutingUpdateStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -153,6 +154,8 @@ fun PlacePicker(
         try {
             val near = nearPoint()
             places = TranziApi.searchPlaces(query, near?.first, near?.second)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             places = emptyList()
         } finally {

@@ -77,6 +77,7 @@ import eu.ofab.tranzi.widget.TranziWidgetProvider as WProv
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.osmdroid.util.GeoPoint
@@ -337,6 +338,8 @@ private fun StopDetailScreen(
         try {
             arrivals = TranziApi.arrivals(stop)
             error = null
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             error = e.message ?: "Error obteniendo tiempos"
         } finally {

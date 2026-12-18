@@ -72,6 +72,7 @@ jobs:
           adb shell settings put global window_animation_scale 0
           adb shell settings put global transition_animation_scale 0
           adb shell settings put global animator_duration_scale 0
+          adb shell settings put global hide_error_dialogs 1
           adb install -r app/build/outputs/apk/debug/app-debug.apk
           adb shell pm grant $PKG android.permission.ACCESS_FINE_LOCATION || true
           adb shell pm grant $PKG android.permission.ACCESS_COARSE_LOCATION || true

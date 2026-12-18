@@ -79,7 +79,7 @@ jobs:
           geo; sleep 2; geo
           adb shell am start -n $PKG/.MainActivity
           wait_text "Buscar destino" 45
-          sleep 20
+          sleep 45
           shot 1
           # Buscar una parada de metro y abrir su tarjeta de llegadas
           tap_text "Buscar destino" 10
@@ -90,7 +90,9 @@ jobs:
           tap_text "Facultat de Magisteri" 15
           wait_text "Cómo llegar" 30
           adb shell input keyevent 111
-          sleep 12
+          sleep 8
+          tap_text "Ver llegadas" 5 || true
+          sleep 20
           shot 2
           # Marcar favorita (parada genérica) para la captura de Favoritos
           tap_text "^☆$" 5 || true
@@ -107,6 +109,8 @@ jobs:
           tap_text "^★$" 8 || adb shell input tap 985 150
           wait_text "Favoritos" 15
           sleep 5
+          adb shell input swipe 540 1800 540 600 400
+          sleep 3
           shot 4
           ls -l screenshots-out/
           EOS

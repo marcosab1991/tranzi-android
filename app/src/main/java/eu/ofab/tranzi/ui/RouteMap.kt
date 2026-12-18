@@ -7,6 +7,7 @@ import android.graphics.Paint
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import eu.ofab.tranzi.data.TranziApi
+import kotlinx.coroutines.CancellationException
 import eu.ofab.tranzi.routing.LiveAdjust
 import eu.ofab.tranzi.routing.Raptor
 import eu.ofab.tranzi.routing.RouteGeometry
@@ -50,6 +51,8 @@ suspend fun fetchLegGeometries(
             ).map { RouteGeometry.LatLng(it.first, it.second) }
             if (fetched.size >= 2) GeometryCache.map[cacheKey] = fetched
             fetched
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             emptyList()
         }

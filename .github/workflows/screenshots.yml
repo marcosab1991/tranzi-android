@@ -79,7 +79,7 @@ jobs:
           geo; sleep 2; geo
           adb shell am start -n $PKG/.MainActivity
           wait_text "Buscar destino" 45
-          for i in 1 2 3 4 5; do geo; sleep 4; done
+          sleep 20
           shot 1
           # Buscar una parada de metro y abrir su tarjeta de llegadas
           tap_text "Buscar destino" 10
@@ -87,9 +87,10 @@ jobs:
           adb shell input text Universitats
           sleep 6
           dump_ui search
-          tap_text "^Universitats" 15 || tap_text "Universitats" 5
+          tap_text "Facultat de Magisteri" 15
           wait_text "Cómo llegar" 30
-          for i in 1 2 3; do geo; sleep 4; done
+          adb shell input keyevent 111
+          sleep 12
           shot 2
           # Marcar favorita (parada genérica) para la captura de Favoritos
           tap_text "^☆$" 5 || true
@@ -97,8 +98,7 @@ jobs:
           # Ruta desde Plaça de l'Ajuntament hasta Universitats
           geo
           tap_text "Cómo llegar" 10
-          sleep 10
-          geo; sleep 8
+          sleep 18
           dump_ui route
           shot 3
           # Salir de la ruta y abrir Favoritos

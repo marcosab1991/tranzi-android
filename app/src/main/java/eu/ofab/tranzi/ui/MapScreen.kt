@@ -71,6 +71,7 @@ import eu.ofab.tranzi.routing.LiveAdjust
 import eu.ofab.tranzi.routing.RouteGeometry
 import eu.ofab.tranzi.routing.RoutingData
 import eu.ofab.tranzi.widget.TranziWidgetProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -165,6 +166,8 @@ fun MapScreen(
             val (d, r) = RoutingHolder.load(context)
             routingData = d
             raptor = r
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             routeMessage = "No se pudieron cargar los horarios locales: ${e.message}"
         }
@@ -356,6 +359,8 @@ fun MapScreen(
                     }
                     .take(MAX_MARKERS)
                 mapError = null
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 mapError = e.message ?: "Error cargando paradas"
             } finally {
@@ -513,6 +518,8 @@ fun MapScreen(
                 if (result.isEmpty()) {
                     routeMessage = "Sin ruta con estos horarios. Prueba con otra parada cercana."
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 routeMessage = e.message ?: "Error calculando la ruta"
             } finally {
@@ -1005,6 +1012,8 @@ private fun MapSearchOverlay(
         searching = true
         try {
             results = TranziApi.searchStops(query).take(6)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             results = emptyList()
         } finally {
@@ -1023,6 +1032,8 @@ private fun MapSearchOverlay(
         try {
             val near = nearPoint()
             places = TranziApi.searchPlaces(query, near?.first, near?.second)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             places = emptyList()
         }
@@ -1247,6 +1258,8 @@ private fun SelectedStopCard(
         try {
             arrivals = TranziApi.arrivals(stop)
             error = null
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             error = e.message
         } finally {

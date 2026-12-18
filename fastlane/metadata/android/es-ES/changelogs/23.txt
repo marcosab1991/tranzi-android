@@ -1,0 +1,1 @@
+Corregido un mensaje de error que aparecía al recargar las paradas del mapa.

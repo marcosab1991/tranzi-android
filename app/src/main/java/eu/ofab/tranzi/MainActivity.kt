@@ -216,6 +216,55 @@ private fun ScreenHeader(title: String, subtitle: String? = null) {
     }
 }
 
+/**
+ * Aviso de proyecto independiente/no oficial, con el mismo texto ya
+ * publicado en https://tranzi.of-ab.eu/sobre-los-datos
+ */
+@Composable
+private fun DisclaimerPanel() {
+    val context = LocalContext.current
+    GlassPanel(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        cornerRadius = 16
+    ) {
+        Column(Modifier.padding(14.dp)) {
+            Text(
+                "Aviso importante: Tranzi es una aplicación independiente. " +
+                    "No es una aplicación oficial y no representa a FGV, " +
+                    "Metrovalencia, EMT València, TMB, TRAM d'Alacant, la " +
+                    "Generalitat Valenciana ni el Ayuntamiento de València, " +
+                    "ni está asociada o avalada por ninguna de estas " +
+                    "organizaciones. Para información oficial, consulta " +
+                    "siempre al operador correspondiente.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "Sobre los datos · tranzi.of-ab.eu/sobre-los-datos",
+                style = MaterialTheme.typography.bodySmall,
+                fontWeight = FontWeight.SemiBold,
+                color = TranziColors.Blue,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable {
+                        runCatching {
+                            context.startActivity(
+                                Intent(
+                                    Intent.ACTION_VIEW,
+                                    Uri.parse("https://tranzi.of-ab.eu/sobre-los-datos")
+                                )
+                            )
+                        }
+                    }
+                    .padding(vertical = 4.dp)
+            )
+        }
+    }
+}
+
 @Composable
 private fun FavoritesScreen(
     store: FavoritesStore,
@@ -243,6 +292,7 @@ private fun FavoritesScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
+        DisclaimerPanel()
         if (favorites.isEmpty()) {
             Column(
                 Modifier

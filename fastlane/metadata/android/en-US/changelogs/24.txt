@@ -1,0 +1,1 @@
+New Tranzi logo and a notice in Favourites that this is an independent, unofficial project using operator data. You can now also install and update the app from our own F-Droid repository.

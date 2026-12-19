@@ -1,0 +1,1 @@
+Nuevo logo de Tranzi y aviso en Favoritos de que es un proyecto independiente, no oficial, con datos de los operadores. Ahora también puedes instalar y actualizar la app desde nuestro repositorio F-Droid propio.

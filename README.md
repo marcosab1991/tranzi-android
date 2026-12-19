@@ -6,6 +6,16 @@ y sin rastreadores. Ciudades cubiertas: **Valencia** (EMT, Metrovalencia y
 MetroBus), **Alicante** (TRAM d'Alacant) y **Barcelona** (TMB, autobús y
 metro).
 
+## Instalación
+
+### F-Droid
+
+Añade el repositorio de Tranzi a F-Droid para recibir actualizaciones automáticas:
+
+https://tranzi.of-ab.eu/fdroid/repo?fingerprint=B8DD1763CCD07B6ED7BB8E955DD8EE00D23962190DA6B7A1AE25F82D799F712A
+
+O manualmente: dirección `https://tranzi.of-ab.eu/fdroid/repo`, huella `B8DD1763CCD07B6ED7BB8E955DD8EE00D23962190DA6B7A1AE25F82D799F712A`.
+
 ## Funciones
 
 - **Mapa principal** con paradas de autobús y estaciones de metro/tranvía.

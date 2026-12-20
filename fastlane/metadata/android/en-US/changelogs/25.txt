@@ -1,0 +1,1 @@
+Very close stops are now grouped into a circle with each operator's colours, like on the web; tap it to pick the stop. Also fixed the marker when selecting a stop: it is now a ring around the original icon.

@@ -1,0 +1,1 @@
+Al tocar un círculo de paradas agrupadas, la hoja cambia al instante aunque otra parada esté abierta, y muestra las llegadas de todas las paradas del grupo juntas, etiquetadas por operador. El círculo agrupado seleccionado ahora tiene un anillo con los colores de los operadores.

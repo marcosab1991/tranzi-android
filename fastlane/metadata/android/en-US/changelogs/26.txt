@@ -1,0 +1,1 @@
+Tapping a grouped-stops circle now switches the sheet instantly even if another stop is open, and shows arrivals from all stops in the group together, labelled by operator. The selected grouped circle now has a ring in the operators colours.

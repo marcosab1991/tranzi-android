@@ -73,6 +73,9 @@ import eu.ofab.tranzi.routing.RoutingData
 import eu.ofab.tranzi.widget.TranziWidgetProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.osmdroid.config.Configuration
@@ -137,6 +140,10 @@ fun MapScreen(
     var mapError by remember { mutableStateOf<String?>(null) }
     var zoomHint by remember { mutableStateOf(false) }
     var selectedStop by remember { mutableStateOf<Stop?>(null) }
+    // Grupo de paragens sobrepostas (círculo misto) selecionado.
+    // Invariante: selectedStop XOR selectedCluster (nunca os dois),
+    // para a folha inferior mostrar sempre a seleção atual.
+    var selectedCluster by remember { mutableStateOf<List<Stop>?>(null) }
     var loadJob by remember { mutableStateOf<Job?>(null) }
 
     // Destino elegido (parada o lugar OSM) y modo ruta sobre este mapa.
@@ -288,42 +295,239 @@ fun MapScreen(
         BitmapDrawable(context.resources, bmp)
     }
 
+    /**
+     * Círculo misto de paragens agrupadas, como a PWA: dividido pelas
+     * cores dos operadores (2 cores = metades diagonais a 135°, como o
+     * linear-gradient da web; mais operadores = mais segmentos).
+     * Um pouco maior que o ponto normal (20 vs 16 na PWA) e com borde
+     * vermelho se houver metro (segmento branco), igual à web.
+     */
+    fun iconForCluster(colors: List<Int>): Drawable =
+        markerIcons.getOrPut("cluster-" + colors.joinToString("-")) {
+            val density = context.resources.displayMetrics.density
+            fun dp(v: Float) = v * density
+            val size = dp(52f).toInt()
+            val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            val center = size / 2f
+            val radius = dp(11f)
+            // Glow suave com a primeira cor, como o box-shadow da web.
+            for ((radiusDp, alpha) in listOf(22f to 26, 18f to 42, 14.5f to 64)) {
+                val glow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = colors.first()
+                    this.alpha = alpha
+                    style = Paint.Style.FILL
+                }
+                canvas.drawCircle(center, center, dp(radiusDp), glow)
+            }
+            val oval = android.graphics.RectF(
+                center - radius, center - radius, center + radius, center + radius
+            )
+            if (colors.size == 2) {
+                // Metades diagonais: 1ª cor em cima à esquerda, 2ª em
+                // baixo à direita (linear-gradient(135deg, c1 50%, c2 50%)).
+                val p1 = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = colors[0]; style = Paint.Style.FILL
+                }
+                val p2 = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = colors[1]; style = Paint.Style.FILL
+                }
+                canvas.drawArc(oval, 135f, 180f, true, p1)
+                canvas.drawArc(oval, -45f, 180f, true, p2)
+            } else {
+                val sweep = 360f / colors.size
+                colors.forEachIndexed { index, color ->
+                    val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        this.color = color; style = Paint.Style.FILL
+                    }
+                    canvas.drawArc(oval, -90f + index * sweep, sweep, true, paint)
+                }
+            }
+            val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                // Borde vermelho se houver metro (segmento branco), como a PWA.
+                color = if (0xFFFFFFFF.toInt() in colors) {
+                    0xFFEF4444.toInt()
+                } else {
+                    0xFFFFFFFF.toInt()
+                }
+                style = Paint.Style.STROKE
+                strokeWidth = dp(2.5f)
+            }
+            canvas.drawCircle(center, center, radius, border)
+            BitmapDrawable(context.resources, bmp)
+        }
+
+    /** Selecionar uma paragem individual (toque, seletor, pesquisa). */
+    fun selectSingleStop(stop: Stop) {
+        selectedCluster = null
+        selectedStop = stop
+        destination = resolveStopChoice(routingData, stop)
+        destinationLabel = stop.typeLabel
+        routeMode = false
+        journeys = emptyList()
+        centerClose(GeoPoint(stop.lat, stop.lng))
+    }
+
+    /**
+     * Selecionar um grupo misto: limpa a paragem/destino anterior para
+     * a folha passar a mostrar o grupo (antes, com destino ativo, a
+     * folha do grupo nem aparecia e ficava a paragem anterior).
+     */
+    fun selectCluster(members: List<Stop>) {
+        selectedStop = null
+        destination = null
+        destinationLabel = null
+        selectedCluster = members
+        routeMode = false
+        journeys = emptyList()
+        centerClose(GeoPoint(members.first().lat, members.first().lng))
+    }
+
+    /**
+     * Anel/aro de seleção: círculo oco à volta do marcador. Num grupo
+     * misto, segmentado pelas cores dos operadores e maior, para se
+     * ler à volta do círculo misto.
+     */
+    fun iconForSelectionRing(colors: List<Int>, radiusDp: Float): Drawable =
+        markerIcons.getOrPut("selection-ring-${colors.joinToString("-")}-$radiusDp") {
+            val density = context.resources.displayMetrics.density
+            fun dp(v: Float) = v * density
+            val size = dp((radiusDp + 8f) * 2f).toInt()
+            val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            val center = size / 2f
+            val radius = dp(radiusDp)
+            // Halo branco sob o anel, para se ler sobre qualquer tile.
+            val halo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = 0xFFFFFFFF.toInt()
+                style = Paint.Style.STROKE
+                strokeWidth = dp(5.5f)
+            }
+            canvas.drawCircle(center, center, radius, halo)
+            val oval = android.graphics.RectF(
+                center - radius, center - radius, center + radius, center + radius
+            )
+            if (colors.size == 1) {
+                val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = colors.first()
+                    style = Paint.Style.STROKE
+                    strokeWidth = dp(3f)
+                }
+                canvas.drawCircle(center, center, radius, stroke)
+            } else {
+                val sweep = 360f / colors.size
+                colors.forEachIndexed { index, color ->
+                    val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        this.color = color
+                        style = Paint.Style.STROKE
+                        strokeWidth = dp(3f)
+                    }
+                    canvas.drawArc(oval, -90f + index * sweep, sweep, false, stroke)
+                }
+            }
+            BitmapDrawable(context.resources, bmp)
+        }
+
     fun redrawMarkers() {
         if (routeMode) return // en modo ruta manda drawRouteOnMap
         mapView.overlays.clear()
         mapView.overlays.add(copyright)
-        for (stop in stops) {
-            if (stop.lat == 0.0 && stop.lng == 0.0) continue
+        // Paragens muito próximas agrupadas num círculo misto com as
+        // cores dos operadores, como a PWA, em vez de marcadores
+        // individuais sobrepostos.
+        val clusters = clusterStops(stops)
+        for (cluster in clusters) {
             val marker = Marker(mapView).apply {
-                position = GeoPoint(stop.lat, stop.lng)
+                position = GeoPoint(cluster.lat, cluster.lng)
                 setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
-                icon = iconFor(stop.type)
-                title = stop.name
+                icon = if (cluster.colors.size > 1) {
+                    iconForCluster(cluster.colors)
+                } else {
+                    iconFor(cluster.members.first().type)
+                }
+                title = cluster.members.joinToString(" · ") { it.name }
                 setOnMarkerClickListener { _, _ ->
-                    // Tocar una parada la convierte en destino a confirmar
-                    // y acerca a calle (v1.16: antes no centraba ni
-                    // acercaba, quedaba el zoom de barrio).
-                    destination = resolveStopChoice(routingData, stop)
-                    destinationLabel = stop.typeLabel
-                    selectedStop = stop
-                    if (stop.lat != 0.0 || stop.lng != 0.0) {
-                        centerClose(GeoPoint(stop.lat, stop.lng))
+                    if (cluster.isSingle) {
+                        // Tocar una parada la convierte en destino a confirmar
+                        // y acerca a calle (v1.16: antes no centraba ni
+                        // acercaba, quedaba el zoom de barrio).
+                        selectSingleStop(cluster.members.first())
+                    } else {
+                        // Grupo misto: selecionar o grupo inteiro; a folha
+                        // mostra as chegadas agregadas de todas as paragens.
+                        selectCluster(cluster.members)
                     }
                     true
                 }
             }
             mapView.overlays.add(marker)
         }
-        // Pin del destino elegido, para confirmarlo visualmente.
-        destination?.let { dest ->
-            val pin = Marker(mapView).apply {
-                position = GeoPoint(dest.lat, dest.lng)
+        // Indicación de selección: anillo hueco alrededor del marcador
+        // (antes un punto rojo macizo encima duplicaba/tapaba el marcador
+        // en todos los operadores). En un grupo mixto el anillo va
+        // alrededor del círculo mixto, segmentado por colores de
+        // operador; también cuando la parada elegida por búsqueda,
+        // favoritos o selector forma parte de un grupo visible.
+        fun stopKey(stop: Stop) = "${stop.type}-${stop.id}"
+        val group = selectedCluster
+        val sel = selectedStop
+        val ringCluster: StopCluster? = when {
+            group != null -> clusters.firstOrNull { cluster ->
+                cluster.members.any { member ->
+                    group.any { stopKey(it) == stopKey(member) }
+                }
+            } ?: StopCluster(group)
+            sel != null && destination != null -> clusters.firstOrNull { cluster ->
+                !cluster.isSingle &&
+                    cluster.members.any { stopKey(it) == stopKey(sel) }
+            }
+            else -> null
+        }
+        if (ringCluster != null) {
+            // Metro: su color de segmento es blanco; en el anillo, rojo,
+            // como el borde de su icono.
+            val ringColors = ringCluster.colors.map { color ->
+                if (color == 0xFFFFFFFF.toInt()) 0xFFEF4444.toInt() else color
+            }.distinct()
+            val ring = Marker(mapView).apply {
+                position = GeoPoint(ringCluster.lat, ringCluster.lng)
                 setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
-                icon = routeDotIcon(context, 0xFFEF4444.toInt(), 11f)
-                title = dest.label
+                icon = iconForSelectionRing(ringColors, 19f)
+                title = ringCluster.members.joinToString(" · ") { it.name }
+                setOnMarkerClickListener { _, _ ->
+                    // Tocar el anillo de un grupo lo selecciona como grupo
+                    // (p. ej. tras elegir una parada del grupo por búsqueda).
+                    if (selectedCluster == null) {
+                        selectCluster(ringCluster.members)
+                    }
+                    true
+                }
+            }
+            mapView.overlays.add(ring)
+        } else if (sel != null && destination != null) {
+            val ringColor = when (sel.type) {
+                "metro", "tmb_metro" -> 0xFFEF4444.toInt()
+                else -> operatorColorArgb(sel.type)
+            }
+            val ring = Marker(mapView).apply {
+                position = GeoPoint(sel.lat, sel.lng)
+                setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                icon = iconForSelectionRing(listOf(ringColor), 16f)
+                title = sel.name
                 setOnMarkerClickListener { _, _ -> true }
             }
-            mapView.overlays.add(pin)
+            mapView.overlays.add(ring)
+        } else {
+            destination?.let { dest ->
+                val pin = Marker(mapView).apply {
+                    position = GeoPoint(dest.lat, dest.lng)
+                    setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                    icon = routeDotIcon(context, 0xFFEF4444.toInt(), 11f)
+                    title = dest.label
+                    setOnMarkerClickListener { _, _ -> true }
+                }
+                mapView.overlays.add(pin)
+            }
         }
         // La posición (cono + punto) por encima de las paradas.
         mapView.overlays.add(myLocation)
@@ -415,7 +619,9 @@ fun MapScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    LaunchedEffect(stops, destination, routeMode) { if (!routeMode) redrawMarkers() }
+    LaunchedEffect(stops, destination, selectedStop, selectedCluster, routeMode) {
+        if (!routeMode) redrawMarkers()
+    }
     LaunchedEffect(Unit) {
         delay(600) // espera a que el mapa tenga tamaño y boundingBox
         loadVisibleStops()
@@ -474,6 +680,7 @@ fun MapScreen(
         destination = choice
         destinationLabel = label
         selectedStop = stop
+        selectedCluster = null
         routeMode = false
         journeys = emptyList()
         if (choice.lat != 0.0 || choice.lng != 0.0) {
@@ -485,6 +692,7 @@ fun MapScreen(
         destination = null
         destinationLabel = null
         selectedStop = null
+        selectedCluster = null
         routeMode = false
         journeys = emptyList()
         routeMessage = null
@@ -586,8 +794,13 @@ fun MapScreen(
         mapView.invalidate()
     }
 
-    BackHandler(enabled = routeMode || destination != null) {
-        if (routeMode) exitRouting() else clearDestination()
+    BackHandler(
+        enabled = routeMode || destination != null || selectedCluster != null
+    ) {
+        when {
+            routeMode -> exitRouting()
+            else -> clearDestination()
+        }
     }
 
     // Destino pedido desde el detalle de una parada (favoritos).
@@ -747,6 +960,7 @@ fun MapScreen(
                                     origin = destination
                                     destination = tmp
                                     selectedStop = null
+                                    selectedCluster = null
                                     if (origin != null && destination != null) {
                                         routePanelExpanded = false
                                         computeRoutes()
@@ -761,6 +975,7 @@ fun MapScreen(
                                 onChoice = { choice ->
                                     destination = choice
                                     selectedStop = null
+                                    selectedCluster = null
                                     if (choice != null) {
                                         hideKeyboard()
                                         routePanelExpanded = false
@@ -783,7 +998,7 @@ fun MapScreen(
                     .align(Alignment.BottomEnd)
                     .padding(
                         end = 16.dp,
-                        bottom = if (destination != null) 300.dp else 28.dp
+                        bottom = if (destination != null || selectedCluster != null) 340.dp else 28.dp
                     )
                     .size(50.dp),
                 cornerRadius = 25,
@@ -817,7 +1032,7 @@ fun MapScreen(
                 }
             }
         }
-        if (zoomHint && destination == null && !routeMode) {
+        if (zoomHint && destination == null && selectedCluster == null && !routeMode) {
             GlassPanel(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -831,7 +1046,7 @@ fun MapScreen(
                 )
             }
         }
-        if (mapError != null && destination == null && !routeMode) {
+        if (mapError != null && destination == null && selectedCluster == null && !routeMode) {
             GlassPanel(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -955,8 +1170,26 @@ fun MapScreen(
             }
         }
 
-        // Destino confirmado visualmente: tarjeta con «Cómo llegar».
+        // Grupo misto selecionado: folha com chegadas agregadas de
+        // todas as paragens do grupo. Sem condição sobre destination:
+        // selecionar o grupo já limpa o destino anterior, e a folha
+        // tem de mostrar sempre a seleção atual.
         if (!routeMode) {
+            selectedCluster?.let { members ->
+                SelectedClusterCard(
+                    members = members,
+                    onSelectStop = { stop -> selectSingleStop(stop) },
+                    onClose = { clearDestination() },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .imePadding()
+                        .padding(12.dp)
+                )
+            }
+        }
+
+        // Destino confirmado visualmente: tarjeta con «Cómo llegar».
+        if (!routeMode && selectedCluster == null) {
             val stop = selectedStop
             val dest = destination
             when {
@@ -1346,6 +1579,198 @@ private fun SelectedStopCard(
                         TranziWidgetProvider.requestUpdate(context)
                     }
                 )
+            }
+        }
+    }
+}
+
+/**
+ * Folha de um grupo misto selecionado: pede as chegadas a CADA paragem
+ * do grupo (cada uma ao seu operador, em paralelo) e mostra-as
+ * agregadas e etiquetadas por operador. Falha de um operador não
+ * esconde as chegadas dos outros. Tocar numa paragem da lista
+ * seleciona-a individualmente (Cómo llegar / favoritos / detalle).
+ */
+@Composable
+private fun SelectedClusterCard(
+    members: List<Stop>,
+    onSelectStop: (Stop) -> Unit,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val membersKey = members.joinToString(",") { "${it.type}-${it.id}" }
+    var results by remember(membersKey) {
+        mutableStateOf<List<Pair<Stop, Result<List<Arrival>>>>?>(null)
+    }
+
+    LaunchedEffect(membersKey) {
+        results = null
+        results = coroutineScope {
+            members.map { stop ->
+                async {
+                    stop to try {
+                        Result.success(TranziApi.arrivals(stop))
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Result.failure(e)
+                    }
+                }
+            }.awaitAll()
+        }
+    }
+
+    val title = members.map { it.name }.distinct()
+        .singleOrNull() ?: "Paradas en este punto"
+    val operators = members.map { it.typeLabel }.distinct().joinToString(" · ")
+    val aggregated = results?.let { res ->
+        aggregateArrivals(
+            res.mapNotNull { (stop, result) ->
+                result.getOrNull()?.let { stop to it }
+            }
+        )
+    }
+    val failures = results?.filter { it.second.isFailure } ?: emptyList()
+
+    GlassPanel(modifier.fillMaxWidth(), cornerRadius = 20) {
+        Column(Modifier.padding(18.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        title,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        operators.uppercase(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Text(
+                    "✕",
+                    modifier = Modifier
+                        .clickable { onClose() }
+                        .padding(6.dp),
+                    fontSize = 17.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            Spacer(Modifier.height(12.dp))
+            when {
+                results == null -> Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    CircularProgressIndicator(
+                        Modifier.size(16.dp), strokeWidth = 2.dp,
+                        color = TranziColors.Blue
+                    )
+                    Text(
+                        "Cargando tiempos de todas las paradas…",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                }
+                aggregated.isNullOrEmpty() && failures.isEmpty() -> Text(
+                    "Sin llegadas previstas ahora mismo.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                else -> LazyColumn(
+                    Modifier.heightIn(max = 300.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    items(aggregated.orEmpty().take(8)) { stopArrival ->
+                        Column {
+                            Text(
+                                buildString {
+                                    append(stopArrival.stop.typeLabel)
+                                    if (stopArrival.stop.name != title) {
+                                        append(" · ")
+                                        append(stopArrival.stop.name)
+                                    }
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            ArrivalRow(
+                                stopArrival.arrival, stopArrival.stop.type
+                            )
+                        }
+                    }
+                    items(failures, key = { "${it.first.type}-${it.first.id}" }) {
+                        (stop, result) ->
+                        Text(
+                            "${stop.typeLabel}: " +
+                                (result.exceptionOrNull()?.message
+                                    ?: "sin respuesta ahora mismo"),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+            Text(
+                "ELEGIR PARADA",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            members.forEach { stop ->
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable { onSelectStop(stop) }
+                        .padding(horizontal = 6.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        Modifier
+                            .size(12.dp)
+                            .clip(CircleShape)
+                            .background(TranziColors.modeColor(stop.type))
+                    )
+                    Column(
+                        Modifier
+                            .weight(1f)
+                            .padding(start = 12.dp)
+                    ) {
+                        Text(
+                            stop.name,
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            buildString {
+                                append(stop.typeLabel)
+                                if (stop.lines.isNotEmpty()) {
+                                    append(" · ")
+                                    append(stop.lines.take(8).joinToString(" "))
+                                }
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Text(
+                        "›",
+                        fontSize = 20.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
         }
     }

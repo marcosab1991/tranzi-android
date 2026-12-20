@@ -1,0 +1,1 @@
+Las paradas muy cercanas ahora se agrupan en un círculo con los colores de cada operador, como en la web; al tocarlo eliges la parada. También corregido el marcador al seleccionar una parada: ahora es un anillo alrededor del icono original.

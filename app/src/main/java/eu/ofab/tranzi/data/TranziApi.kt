@@ -25,6 +25,24 @@ object TranziApi {
 
     const val BASE_URL = "https://tranzi.of-ab.eu"
 
+    /**
+     * EMT (geoportal directo y respaldo del servidor) no ha respondido.
+     * Confirmado 2026-12-27: EMT bloquea IPs de fuera de España (p. ej.
+     * WiFi en Portugal); con datos móviles españoles sí responde. Se
+     * muestra tal cual en la hoja de parada, nunca un vacío silencioso.
+     */
+    const val EMT_NO_RESPONSE = "EMT no responde en esta red"
+
+    /**
+     * Espera entre refrescos de llegadas: 30 s en éxito y backoff en
+     * error (60 s, 120 s) para no martillar una fuente caída.
+     */
+    fun refreshDelayMs(consecutiveErrors: Int): Long = when {
+        consecutiveErrors <= 0 -> 30_000L
+        consecutiveErrors == 1 -> 60_000L
+        else -> 120_000L
+    }
+
     suspend fun searchStops(query: String): List<Stop> =
         withContext(Dispatchers.IO) { searchStopsBlocking(query) }
 
@@ -51,18 +69,29 @@ object TranziApi {
         // /api/eta del servidor usa otro endpoint de EMT con timeout de
         // 2 s desde la IP del VPS y devuelve {timeout:true} casi siempre,
         // mientras que la PWA —que va directo— sí muestra los tiempos.
+        // Si el geoportal responde vacío (sin buses ahora) no es un
+        // error; si ni siquiera responde y el servidor tampoco da
+        // tiempos, es EMT inalcanzable en esta red: error claro.
+        var directFailed = false
         if (stop.type == "bus") {
             try {
                 val direct = fetchDirectBusEta(stop.id, connectTimeoutMs, readTimeoutMs)
                 if (direct.isNotEmpty()) return direct
             } catch (e: Exception) {
                 // Sin respuesta directa: se intenta el servidor como respaldo.
+                directFailed = true
             }
         }
         val id = URLEncoder.encode(stop.id, "UTF-8")
         val type = URLEncoder.encode(stop.type, "UTF-8")
-        val json = getJson("$BASE_URL/api/eta?id=$id&type=$type", connectTimeoutMs, readTimeoutMs)
+        val json = try {
+            getJson("$BASE_URL/api/eta?id=$id&type=$type", connectTimeoutMs, readTimeoutMs)
+        } catch (e: Exception) {
+            if (directFailed) throw TranziApiException(EMT_NO_RESPONSE)
+            throw e
+        }
         if (!json.optBoolean("success")) {
+            if (directFailed) throw TranziApiException(EMT_NO_RESPONSE)
             // El servidor marca timeout=true cuando la fuente en tiempo real
             // (p. ej. EMT) no responde a tiempo; no es un error de la app.
             if (json.optBoolean("timeout")) {
@@ -72,9 +101,14 @@ object TranziApi {
             }
             throw TranziApiException(json.optString("error", "Error obteniendo tiempos"))
         }
-        val data = json.optJSONArray("data") ?: return emptyList()
-        return List(data.length()) { Arrival.fromJson(data.getJSONObject(it)) }
-            .sortedBy { it.etaMinutes }
+        val data = json.optJSONArray("data")
+        val arrivals = if (data == null) emptyList() else
+            List(data.length()) { Arrival.fromJson(data.getJSONObject(it)) }
+                .sortedBy { it.etaMinutes }
+        if (arrivals.isEmpty() && directFailed) {
+            throw TranziApiException(EMT_NO_RESPONSE)
+        }
+        return arrivals
     }
 
     suspend fun stopsInBounds(

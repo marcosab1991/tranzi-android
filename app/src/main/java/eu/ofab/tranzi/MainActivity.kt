@@ -7,6 +7,13 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -26,10 +33,19 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
+import androidx.compose.material3.SwipeToDismissBox
+import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -41,6 +57,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
@@ -56,16 +73,25 @@ import eu.ofab.tranzi.data.FavoritesStore
 import eu.ofab.tranzi.data.Stop
 import eu.ofab.tranzi.data.TranziApi
 import eu.ofab.tranzi.ui.ArrivalRow
+import eu.ofab.tranzi.ui.ArrivalSkeleton
+import eu.ofab.tranzi.ui.DraggableSheet
+import eu.ofab.tranzi.ui.EmptyState
 import eu.ofab.tranzi.ui.GlassButton
 import eu.ofab.tranzi.ui.GlassPanel
-import eu.ofab.tranzi.ui.GlassSearchField
 import eu.ofab.tranzi.ui.LineBadges
+import eu.ofab.tranzi.ui.LiveDot
+import eu.ofab.tranzi.ui.LocalReducedMotion
 import eu.ofab.tranzi.ui.MapScreen
 import eu.ofab.tranzi.ui.PrimaryButton
+import eu.ofab.tranzi.ui.SheetAnchor
 import eu.ofab.tranzi.ui.StarButton
 import eu.ofab.tranzi.ui.StopTypeLabel
 import eu.ofab.tranzi.ui.TranziColors
+import eu.ofab.tranzi.ui.TranziIconButton
+import eu.ofab.tranzi.ui.TranziIcons
 import eu.ofab.tranzi.ui.TranziTheme
+import eu.ofab.tranzi.ui.rememberReducedMotion
+import eu.ofab.tranzi.ui.staggerIn
 import eu.ofab.tranzi.widget.TranziWidgetProvider
 import eu.ofab.tranzi.widget.WidgetCache
 import android.content.Intent
@@ -87,7 +113,12 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContent {
             TranziTheme {
-                TranziApp()
+                // Reduced motion do sistema para toda a app (v1.26).
+                CompositionLocalProvider(
+                    LocalReducedMotion provides rememberReducedMotion()
+                ) {
+                    TranziApp()
+                }
             }
         }
     }
@@ -100,15 +131,20 @@ private fun TranziApp() {
     // Sin menú inferior: mapa a pantalla completa y Favoritos como capa
     // que se abre desde la ★ de la barra superior de búsqueda.
     var showFavorites by remember { mutableStateOf(false) }
+    var favoritesDismissRequest by remember { mutableIntStateOf(0) }
     var mapCenter by remember { mutableStateOf<GeoPoint?>(null) }
     var mapZoom by remember { mutableStateOf(15.0) }
     var selected by remember { mutableStateOf<Stop?>(null) }
+    // Última paragem do detalhe, para a saída animada ter conteúdo.
+    var detailStop by remember { mutableStateOf<Stop?>(null) }
+    LaunchedEffect(selected) { if (selected != null) detailStop = selected }
     var mapDestination by remember { mutableStateOf<Stop?>(null) }
     var favoritesVersion by remember { mutableIntStateOf(0) }
 
     BackHandler(enabled = selected != null) { selected = null }
     BackHandler(enabled = selected == null && showFavorites) {
-        showFavorites = false
+        // A folha desliza para fora antes de fechar.
+        favoritesDismissRequest++
     }
 
     // Al volver a la app, refrescar el widget: WorkManager solo no
@@ -144,73 +180,51 @@ private fun TranziApp() {
             onPendingDestinationConsumed = { mapDestination = null },
             onOpenFavorites = { showFavorites = true }
         )
+        // Favoritos como folha expandida sobre o mapa (v1.26): o
+        // contexto do mapa mantém-se e arrastar para baixo volta.
         if (showFavorites) {
-            Box(
-                Modifier
-                    .fillMaxSize()
-                    .background(MaterialTheme.colorScheme.background)
-            ) {
-                FavoritesScreen(
-                    store = store,
-                    favoritesVersion = favoritesVersion,
-                    onStopClick = { selected = it },
-                    onGoSearch = { showFavorites = false },
-                    onFavoritesChanged = { favoritesVersion++ },
-                    onClose = { showFavorites = false }
-                )
-            }
-        }
-        val stop = selected
-        if (stop != null) {
-            Box(
-                Modifier
-                    .fillMaxSize()
-                    .background(MaterialTheme.colorScheme.background)
-            ) {
-                StopDetailScreen(
-                    stop = stop,
-                    store = store,
-                    onBack = { selected = null },
-                    onDirections = {
-                        mapDestination = stop
-                        selected = null
-                        showFavorites = false
-                    },
-                    onFavoritesChanged = { favoritesVersion++ }
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun ScreenHeader(title: String, subtitle: String? = null) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .padding(start = 20.dp, end = 20.dp, top = 20.dp, bottom = 4.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Image(
-            painter = painterResource(R.drawable.ic_tranzi_logo),
-            contentDescription = null,
-            modifier = Modifier
-                .size(36.dp)
-                .clip(RoundedCornerShape(9.dp))
-        )
-        Spacer(Modifier.width(12.dp))
-        Column {
-            Text(
-                title,
-                style = MaterialTheme.typography.headlineSmall,
-                fontWeight = FontWeight.Bold
+            FavoritesSheet(
+                store = store,
+                favoritesVersion = favoritesVersion,
+                dismissRequest = favoritesDismissRequest,
+                onStopClick = { selected = it },
+                onFavoritesChanged = { favoritesVersion++ },
+                onDismiss = { showFavorites = false }
             )
-            if (subtitle != null) {
-                Text(
-                    subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+        }
+        val reduced = LocalReducedMotion.current
+        AnimatedVisibility(
+            visible = selected != null,
+            enter = if (reduced) {
+                fadeIn(tween(140))
+            } else {
+                slideInHorizontally(tween(280)) { it / 3 } + fadeIn(tween(200))
+            },
+            exit = if (reduced) {
+                fadeOut(tween(120))
+            } else {
+                slideOutHorizontally(tween(240)) { it / 3 } + fadeOut(tween(160))
+            }
+        ) {
+            val stop = detailStop
+            if (stop != null) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .background(MaterialTheme.colorScheme.background)
+                ) {
+                    StopDetailScreen(
+                        stop = stop,
+                        store = store,
+                        onBack = { selected = null },
+                        onDirections = {
+                            mapDestination = stop
+                            selected = null
+                            showFavorites = false
+                        },
+                        onFavoritesChanged = { favoritesVersion++ }
+                    )
+                }
             }
         }
     }
@@ -224,9 +238,7 @@ private fun ScreenHeader(title: String, subtitle: String? = null) {
 private fun DisclaimerPanel() {
     val context = LocalContext.current
     GlassPanel(
-        Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+        Modifier.fillMaxWidth(),
         cornerRadius = 16
     ) {
         Column(Modifier.padding(14.dp)) {
@@ -265,104 +277,297 @@ private fun DisclaimerPanel() {
     }
 }
 
+/**
+ * Favoritos como folha expandida sobre o mapa (v1.26): cada favorito
+ * mostra as próximas chegadas ao vivo, swipe para remover com
+ * desfazer (a estrela continua como via sem gesto) e arrastar a
+ * folha para baixo volta ao mapa onde estava. O detalhe completo
+ * continua a existir ao tocar num favorito.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun FavoritesScreen(
+private fun FavoritesSheet(
     store: FavoritesStore,
     favoritesVersion: Int,
+    dismissRequest: Int,
     onStopClick: (Stop) -> Unit,
-    onGoSearch: () -> Unit,
     onFavoritesChanged: () -> Unit,
-    onClose: () -> Unit = {}
+    onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val favorites = remember(favoritesVersion) { store.favorites() }
     val widgetStops = remember(favoritesVersion) { store.widgetStops() }
+    val snackbarHost = remember { SnackbarHostState() }
 
-    Column(Modifier.fillMaxSize()) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.weight(1f)) {
-                ScreenHeader("Favoritos", "Tus paradas y las del widget")
-            }
-            Text(
-                "✕",
-                modifier = Modifier
-                    .clickable { onClose() }
-                    .padding(horizontal = 20.dp, vertical = 12.dp),
-                fontSize = 20.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+    fun removeWithUndo(stop: Stop) {
+        val wasInWidget = store.isInWidget(stop)
+        store.toggleFavorite(stop)
+        onFavoritesChanged()
+        TranziWidgetProvider.requestUpdate(context)
+        scope.launch {
+            val result = snackbarHost.showSnackbar(
+                message = "«${stop.name}» quitada de favoritos",
+                actionLabel = "Deshacer",
+                duration = SnackbarDuration.Short
             )
-        }
-        DisclaimerPanel()
-        if (favorites.isEmpty()) {
-            Column(
-                Modifier
-                    .fillMaxSize()
-                    .padding(24.dp),
-                verticalArrangement = Arrangement.Center,
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Text("★", fontSize = 42.sp, color = TranziColors.StarAmber)
-                Spacer(Modifier.height(12.dp))
-                Text(
-                    "Aún no tienes paradas favoritas",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    "Busca una parada de EMT o Metrovalencia en el mapa y márcala con ★. " +
-                        "Podrás poner varias en el widget de inicio.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(Modifier.height(20.dp))
-                PrimaryButton("Buscar en el mapa", onGoSearch)
+            if (result == SnackbarResult.ActionPerformed) {
+                store.ensureFavorite(stop)
+                if (wasInWidget && !store.isInWidget(stop)) {
+                    store.toggleWidgetStop(stop)
+                }
+                onFavoritesChanged()
+                TranziWidgetProvider.requestUpdate(context)
             }
-            return@Column
         }
+    }
 
-        LazyColumn(
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            item {
-                GlassPanel(Modifier.fillMaxWidth(), cornerRadius = 16) {
-                    Column(Modifier.padding(14.dp)) {
+    Box(Modifier.fillMaxSize()) {
+        DraggableSheet(
+            initialAnchor = SheetAnchor.Expanded,
+            peekHeight = 200.dp,
+            halfFraction = 0.55f,
+            dismissRequest = dismissRequest,
+            onDismiss = onDismiss,
+            header = { _, dismiss ->
+                Row(
+                    Modifier.padding(start = 20.dp, end = 8.dp, bottom = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Image(
+                        painter = painterResource(R.drawable.ic_tranzi_logo),
+                        contentDescription = null,
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(RoundedCornerShape(9.dp))
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
                         Text(
-                            "Widget de inicio · ${widgetStops.size}/${FavoritesStore.MAX_WIDGET_STOPS} paradas",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold
+                            "Favoritos",
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.Bold
                         )
-                        Spacer(Modifier.height(4.dp))
                         Text(
-                            "Toca «En widget» en cada parada para añadirla o quitarla. " +
-                                "El widget muestra las próximas llegadas de todas a la vez.",
+                            "Tus paradas y las del widget",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        WidgetDiagPanel(store)
+                    }
+                    TranziIconButton(
+                        icon = TranziIcons.Close,
+                        contentDescription = "Cerrar favoritos",
+                        onClick = dismiss,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        ) { _ ->
+            if (favorites.isEmpty()) {
+                Column(
+                    Modifier
+                        .fillMaxSize()
+                        .padding(24.dp),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Icon(
+                        TranziIcons.StarBorder,
+                        contentDescription = null,
+                        tint = TranziColors.StarAmber,
+                        modifier = Modifier.size(48.dp)
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        "Aún no tienes paradas favoritas",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "Busca una parada de EMT o Metrovalencia en el mapa " +
+                            "y márcala con la estrella. Podrás poner varias " +
+                            "en el widget de inicio.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(20.dp))
+                    PrimaryButton("Buscar en el mapa", onDismiss)
+                }
+            } else {
+                LazyColumn(
+                    contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    item {
+                        GlassPanel(Modifier.fillMaxWidth(), cornerRadius = 16) {
+                            Column(Modifier.padding(14.dp)) {
+                                Text(
+                                    "Widget de inicio · ${widgetStops.size}/" +
+                                        "${FavoritesStore.MAX_WIDGET_STOPS} paradas",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    "Toca «En widget» en cada parada para " +
+                                        "añadirla o quitarla. El widget muestra " +
+                                        "las próximas llegadas de todas a la vez. " +
+                                        "Desliza un favorito para quitarlo.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme
+                                        .onSurfaceVariant
+                                )
+                                WidgetDiagPanel(store)
+                            }
+                        }
+                    }
+                    items(
+                        favorites,
+                        key = { "${it.type}-${it.id}" }
+                    ) { stop ->
+                        val inWidget = widgetStops.any {
+                            it.id == stop.id && it.type == stop.type
+                        }
+                        val dismissState = rememberSwipeToDismissBoxState(
+                            confirmValueChange = { value ->
+                                if (value == SwipeToDismissBoxValue.EndToStart) {
+                                    removeWithUndo(stop)
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                        )
+                        SwipeToDismissBox(
+                            state = dismissState,
+                            enableDismissFromStartToEnd = false,
+                            backgroundContent = {
+                                Box(
+                                    Modifier
+                                        .fillMaxSize()
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(
+                                            TranziColors.BusRed
+                                                .copy(alpha = 0.85f)
+                                        )
+                                        .padding(horizontal = 20.dp),
+                                    contentAlignment = Alignment.CenterEnd
+                                ) {
+                                    Icon(
+                                        TranziIcons.Delete,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(26.dp)
+                                    )
+                                }
+                            }
+                        ) {
+                            FavoriteStopCard(
+                                stop = stop,
+                                inWidget = inWidget,
+                                index = favorites.indexOf(stop),
+                                onClick = { onStopClick(stop) },
+                                onToggleFavorite = { removeWithUndo(stop) },
+                                onToggleWidget = {
+                                    store.toggleWidgetStop(stop)
+                                    onFavoritesChanged()
+                                    TranziWidgetProvider.requestUpdate(context)
+                                }
+                            )
+                        }
+                    }
+                    item { DisclaimerPanel() }
+                }
+            }
+        }
+        SnackbarHost(
+            hostState = snackbarHost,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(16.dp)
+        )
+    }
+}
+
+/** Cartão de favorito com próximas chegadas ao vivo (refresca 45 s). */
+@Composable
+private fun FavoriteStopCard(
+    stop: Stop,
+    inWidget: Boolean,
+    index: Int,
+    onClick: () -> Unit,
+    onToggleFavorite: () -> Unit,
+    onToggleWidget: () -> Unit
+) {
+    var arrivals by remember(stop.id, stop.type) {
+        mutableStateOf<List<Arrival>?>(null)
+    }
+    LaunchedEffect(stop.id, stop.type) {
+        while (true) {
+            arrivals = try {
+                TranziApi.arrivals(stop)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                arrivals ?: emptyList()
+            }
+            delay(45_000)
+        }
+    }
+    GlassPanel(
+        Modifier
+            .fillMaxWidth()
+            .staggerIn(index),
+        cornerRadius = 16,
+        onClick = onClick
+    ) {
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    Modifier
+                        .size(11.dp)
+                        .clip(CircleShape)
+                        .background(TranziColors.modeColor(stop.type))
+                )
+                Column(
+                    Modifier
+                        .weight(1f)
+                        .padding(start = 12.dp)
+                ) {
+                    Text(
+                        stop.name,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    StopTypeLabel(stop)
+                }
+                StarButton(true, onToggleFavorite, sizeSp = 24)
+            }
+            Spacer(Modifier.height(10.dp))
+            when {
+                arrivals == null -> ArrivalSkeleton(rows = 1)
+                arrivals!!.isEmpty() -> Text(
+                    "Sin llegadas previstas ahora mismo.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                else -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    arrivals!!.take(2).forEach { arrival ->
+                        ArrivalRow(arrival, stop.type)
                     }
                 }
             }
-            items(favorites, key = { "${it.type}-${it.id}" }) { stop ->
-                val inWidget = widgetStops.any { it.id == stop.id && it.type == stop.type }
-                StopCard(
-                    stop = stop,
-                    isFavorite = true,
-                    inWidget = inWidget,
-                    onClick = { onStopClick(stop) },
-                    onToggleFavorite = {
-                        store.toggleFavorite(stop)
-                        onFavoritesChanged()
-                        TranziWidgetProvider.requestUpdate(context)
-                    },
-                    onToggleWidget = {
-                        store.toggleWidgetStop(stop)
-                        onFavoritesChanged()
-                        TranziWidgetProvider.requestUpdate(context)
-                    }
-                )
-            }
+            Spacer(Modifier.height(10.dp))
+            GlassButton(
+                text = if (inWidget) "En widget" else "Añadir al widget",
+                icon = TranziIcons.Widgets,
+                active = inWidget,
+                onClick = onToggleWidget
+            )
         }
     }
 }
@@ -411,14 +616,12 @@ private fun StopDetailScreen(
                 .padding(start = 8.dp, end = 20.dp, top = 16.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                "←",
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .clickable { onBack() }
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                fontSize = 22.sp,
-                color = MaterialTheme.colorScheme.onSurface
+            TranziIconButton(
+                icon = TranziIcons.ArrowBack,
+                contentDescription = "Volver",
+                onClick = onBack,
+                tint = MaterialTheme.colorScheme.onSurface,
+                iconSize = 24.dp
             )
             Column(Modifier.weight(1f)) {
                 Text(
@@ -449,14 +652,17 @@ private fun StopDetailScreen(
                     Spacer(Modifier.height(14.dp))
                 }
                 PrimaryButton(
-                    text = "➔ Cómo llegar",
+                    text = "Cómo llegar",
+                    icon = TranziIcons.Directions,
                     onClick = onDirections,
                     modifier = Modifier.fillMaxWidth()
                 )
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     GlassButton(
-                        text = if (isFavorite) "★ Favorita" else "☆ Favorita",
+                        text = "Favorita",
+                        icon = if (isFavorite) TranziIcons.Star
+                        else TranziIcons.StarBorder,
                         active = isFavorite,
                         onClick = {
                             isFavorite = store.toggleFavorite(stop)
@@ -467,7 +673,8 @@ private fun StopDetailScreen(
                         modifier = Modifier.weight(1f)
                     )
                     GlassButton(
-                        text = if (inWidget) "▦ En el widget" else "▦ Añadir al widget",
+                        text = if (inWidget) "En el widget" else "Añadir al widget",
+                        icon = TranziIcons.Widgets,
                         active = inWidget,
                         onClick = {
                             if (!isFavorite) {
@@ -501,12 +708,7 @@ private fun StopDetailScreen(
                 .padding(horizontal = 20.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(
-                Modifier
-                    .size(8.dp)
-                    .clip(CircleShape)
-                    .background(TranziColors.EtaGreen)
-            )
+            LiveDot(sizeDp = 8)
             Spacer(Modifier.width(8.dp))
             Text(
                 "Próximas llegadas",
@@ -514,25 +716,47 @@ private fun StopDetailScreen(
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.weight(1f)
             )
-            Text(
-                "↻ Actualizar",
-                modifier = Modifier
+            val reducedMotion = LocalReducedMotion.current
+            val refreshSpin by animateFloatAsState(
+                targetValue = if (loading) 360f else 0f,
+                animationSpec = tween(600),
+                label = "refreshSpin"
+            )
+            Row(
+                Modifier
                     .clip(RoundedCornerShape(8.dp))
                     .clickable {
                         loading = true
                         scope.launch { load() }
                     }
-                    .padding(8.dp),
-                style = MaterialTheme.typography.labelLarge,
-                color = TranziColors.Blue
-            )
+                    .padding(horizontal = 10.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    TranziIcons.Refresh,
+                    contentDescription = null,
+                    tint = TranziColors.Blue,
+                    modifier = Modifier
+                        .size(18.dp)
+                        .graphicsLayer {
+                            rotationZ = if (reducedMotion) 0f else refreshSpin
+                        }
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    "Actualizar",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = TranziColors.Blue
+                )
+            }
         }
         Spacer(Modifier.height(6.dp))
 
         when {
-            loading && arrivals.isEmpty() -> Box(
-                Modifier.fillMaxSize(), contentAlignment = Alignment.Center
-            ) { CircularProgressIndicator(color = TranziColors.Blue) }
+            loading && arrivals.isEmpty() -> ArrivalSkeleton(
+                rows = 4,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+            )
 
             error != null && arrivals.isEmpty() -> Column(
                 Modifier
@@ -552,7 +776,12 @@ private fun StopDetailScreen(
                 })
             }
 
-            arrivals.isEmpty() -> MessageText("Sin llegadas previstas ahora mismo.")
+            arrivals.isEmpty() -> EmptyState(
+                icon = TranziIcons.Schedule,
+                title = "Sin llegadas previstas ahora mismo",
+                subtitle = "Vuelve a intentarlo en unos minutos",
+                modifier = Modifier.padding(top = 24.dp)
+            )
 
             else -> LazyColumn(
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
@@ -567,81 +796,15 @@ private fun StopDetailScreen(
                         )
                     }
                 }
-                items(arrivals) { arrival -> ArrivalRow(arrival, stop.type) }
-            }
-        }
-    }
-}
-
-@Composable
-private fun StopCard(
-    stop: Stop,
-    isFavorite: Boolean,
-    inWidget: Boolean,
-    onClick: () -> Unit,
-    onToggleFavorite: (() -> Unit)?,
-    onToggleWidget: (() -> Unit)?
-) {
-    GlassPanel(Modifier.fillMaxWidth(), cornerRadius = 16, onClick = onClick) {
-        Row(
-            Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Box(
-                Modifier
-                    .size(11.dp)
-                    .clip(CircleShape)
-                    .background(TranziColors.modeColor(stop.type))
-            )
-            Column(
-                Modifier
-                    .weight(1f)
-                    .padding(start = 12.dp)
-            ) {
-                Text(
-                    stop.name,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(Modifier.height(2.dp))
-                StopTypeLabel(stop)
-                if (stop.lines.isNotEmpty()) {
-                    Spacer(Modifier.height(8.dp))
-                    LineBadges(stop.lines, stop.type)
-                }
-                if (onToggleWidget != null) {
-                    Spacer(Modifier.height(10.dp))
-                    GlassButton(
-                        text = if (inWidget) "▦ En widget" else "▦ Añadir al widget",
-                        active = inWidget,
-                        onClick = onToggleWidget
-                    )
+                items(arrivals.withIndex().toList(),
+                    key = { (index, arrival) ->
+                        "${arrival.line}|${arrival.destination}|$index"
+                    }
+                ) { (index, arrival) ->
+                    ArrivalRow(arrival, stop.type, Modifier.staggerIn(index))
                 }
             }
-            if (onToggleFavorite != null) {
-                StarButton(isFavorite, onToggleFavorite, sizeSp = 24)
-            } else if (isFavorite) {
-                Text("★", fontSize = 20.sp, color = TranziColors.StarAmber)
-            }
         }
-    }
-}
-
-@Composable
-private fun MessageText(text: String) {
-    Box(
-        Modifier
-            .fillMaxSize()
-            .padding(24.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text,
-            style = MaterialTheme.typography.bodyLarge,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
     }
 }
 
@@ -694,7 +857,7 @@ private fun WidgetDiagPanel(store: FavoritesStore) {
     )
     Spacer(Modifier.height(4.dp))
     Text(
-        "Último toque ↻ en el widget · ${hhmm(diag.tapAt)}",
+        "Último toque de refresco en el widget · ${hhmm(diag.tapAt)}",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant
     )
@@ -743,10 +906,14 @@ private fun WidgetDiagPanel(store: FavoritesStore) {
     )
     Spacer(Modifier.height(10.dp))
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        GlassButton("↻ Actualizar widget ahora", onClick = {
+        GlassButton(
+            "Actualizar widget ahora",
+            icon = TranziIcons.Refresh,
+            onClick = {
             TranziWidgetProvider.requestUpdate(context)
             scope.launch { delay(3_000); tick++ }
-        })
+            }
+        )
         GlassButton("Alarmas exactas", onClick = {
             runCatching {
                 if (Build.VERSION.SDK_INT >= 31) context.startActivity(

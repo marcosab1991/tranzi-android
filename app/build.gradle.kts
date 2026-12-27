@@ -12,11 +12,18 @@ android {
         applicationId = "eu.ofab.tranzi"
         minSdk = 26
         targetSdk = 34
-        versionCode = 26
-        versionName = "1.25"
+        versionCode = 27
+        versionName = "1.26"
     }
 
     buildTypes {
+        // Variante de teste: instala ao lado da app do repo F-Droid
+        // (applicationId e nome diferentes, não a atualiza).
+        create("preview") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".testing"
+            versionNameSuffix = "-testing"
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(

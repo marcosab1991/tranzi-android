@@ -14,7 +14,18 @@ import android.location.LocationManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,10 +42,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.ui.draw.clip
@@ -55,10 +66,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -66,6 +79,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import eu.ofab.tranzi.data.Arrival
 import eu.ofab.tranzi.data.FavoritesStore
 import eu.ofab.tranzi.data.Stop
+import eu.ofab.tranzi.data.RecentStopsStore
 import eu.ofab.tranzi.data.TranziApi
 import eu.ofab.tranzi.routing.LiveAdjust
 import eu.ofab.tranzi.routing.RouteGeometry
@@ -86,8 +100,12 @@ import org.osmdroid.tileprovider.tilesource.TileSourceFactory
 import org.osmdroid.util.GeoPoint
 import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.CopyrightOverlay
+import org.osmdroid.views.overlay.MapEventsOverlay
 import org.osmdroid.views.overlay.Marker
+import org.osmdroid.events.MapEventsReceiver
 import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.pow
 
 private val VALENCIA = GeoPoint(39.4699, -0.3763)
 private const val MIN_ZOOM_FOR_STOPS = 14.0
@@ -145,6 +163,12 @@ fun MapScreen(
     // para a folha inferior mostrar sempre a seleção atual.
     var selectedCluster by remember { mutableStateOf<List<Stop>?>(null) }
     var loadJob by remember { mutableStateOf<Job?>(null) }
+    // Folha inferior (v1.26): altura estável atual e pedido de fecho
+    // animado (botão voltar fecha com animação, não de repente).
+    var sheetAnchor by remember { mutableStateOf(SheetAnchor.Half) }
+    var sheetDismissRequest by remember { mutableStateOf(0) }
+    var sheetCollapseRequest by remember { mutableStateOf(0) }
+    val reducedMotion = LocalReducedMotion.current
 
     // Destino elegido (parada o lugar OSM) y modo ruta sobre este mapa.
     var routingData by remember { mutableStateOf<RoutingData?>(null) }
@@ -211,7 +235,28 @@ fun MapScreen(
     // Punto azul con pulso y cono de orientación, como la web/Google Maps
     // (sustituye la flecha gigante por defecto de osmdroid).
     val myLocation = remember { UserLocationOverlay(context) }
+    // Anel pulsante do marcador selecionado (só ele anima).
+    val selectionPulse = remember { SelectionPulseOverlay(context) }
+    selectionPulse.reducedMotion = reducedMotion
     val copyright = remember { CopyrightOverlay(context) }
+    // Tocar no mapa (fora de marcadores/folha) recolhe a folha para
+    // «espreitar» e esconde o teclado da pesquisa.
+    val mapEvents = remember {
+        MapEventsOverlay(object : MapEventsReceiver {
+            override fun singleTapConfirmedHelper(p: GeoPoint?): Boolean {
+                hideKeyboard()
+                if (!routeMode &&
+                    (destination != null || selectedCluster != null) &&
+                    sheetAnchor != SheetAnchor.Peek
+                ) {
+                    sheetCollapseRequest++
+                }
+                return false
+            }
+
+            override fun longPressHelper(p: GeoPoint?): Boolean = false
+        })
+    }
     val markerIcons = remember { mutableMapOf<String, Drawable>() }
 
     /**
@@ -222,7 +267,62 @@ fun MapScreen(
      * barrio entero al buscar destino). post{} espera al layout y
      * setCenter+setZoom síncronos garantizan el zoom al instante.
      */
-    fun centerClose(point: GeoPoint, zoom: Double = CLOSE_ZOOM) {
+    /**
+     * Centro do mapa deslocado para sul, para a paragem ficar visível
+     * acima da folha (padrão Wolt: folha e câmara movem-se juntas).
+     * Cálculo determinístico por metros/pixel, sem depender da
+     * projeção ainda por desenhar.
+     */
+    fun centerAboveSheet(point: GeoPoint, anchor: SheetAnchor, zoom: Double): GeoPoint {
+        val heightPx = mapView.height
+        if (heightPx <= 0 || anchor == SheetAnchor.Peek) return point
+        val density = context.resources.displayMetrics.density
+        val sheetFraction = when (anchor) {
+            SheetAnchor.Peek -> 0f
+            SheetAnchor.Half -> 0.54f
+            SheetAnchor.Expanded -> 0.92f
+        }
+        val visiblePx = heightPx * (1f - sheetFraction)
+        // Alvo: meio da zona visível, mas nunca debaixo da barra de
+        // pesquisa (~120 dp do topo) quando a folha está expandida.
+        val targetY = maxOf(visiblePx / 2f, 120f * density)
+        val dyPx = heightPx / 2f - targetY
+        if (dyPx <= 0f) return point
+        val metersPerPixel = 156543.03392 *
+            cos(Math.toRadians(point.latitude)) / 2.0.pow(zoom)
+        val dLat = dyPx * metersPerPixel / 111_320.0
+        return GeoPoint(point.latitude - dLat, point.longitude)
+    }
+
+    /** Reenquadra a seleção quando a folha muda de altura estável. */
+    fun offsetMapForSheet(anchor: SheetAnchor) {
+        val point = when {
+            selectedCluster != null -> selectedCluster!!.first()
+                .let { GeoPoint(it.lat, it.lng) }
+            selectedStop != null -> selectedStop!!
+                .let { GeoPoint(it.lat, it.lng) }
+            destination != null -> destination!!
+                .let { GeoPoint(it.lat, it.lng) }
+            else -> return
+        }
+        val target = centerAboveSheet(point, anchor, mapView.zoomLevelDouble)
+        mapView.post {
+            if (reducedMotion) {
+                mapView.controller.setCenter(target)
+            } else {
+                mapView.controller.animateTo(
+                    target, mapView.zoomLevelDouble, 350L
+                )
+            }
+            mapView.invalidate()
+        }
+    }
+
+    fun centerClose(
+        point: GeoPoint,
+        zoom: Double = CLOSE_ZOOM,
+        sheetAnchor: SheetAnchor? = SheetAnchor.Half
+    ) {
         // v1.16: zoom ANTES que centro. setZoomLevel() de osmdroid
         // preserva el centro actual de la proyección y reescribe el
         // centro esperado: con setCenter+setZoom el zoom se aplicaba
@@ -232,7 +332,10 @@ fun MapScreen(
         fun apply() {
             mapView.controller.stopAnimation(false)
             mapView.controller.setZoom(zoom)
-            mapView.controller.setCenter(point)
+            mapView.controller.setCenter(
+                if (sheetAnchor != null) centerAboveSheet(point, sheetAnchor, zoom)
+                else point
+            )
             currentZoom = mapView.zoomLevelDouble
             mapView.invalidate()
         }
@@ -432,6 +535,10 @@ fun MapScreen(
         if (routeMode) return // en modo ruta manda drawRouteOnMap
         mapView.overlays.clear()
         mapView.overlays.add(copyright)
+        mapView.overlays.add(mapEvents)
+        // Anel pulsante por baixo dos marcadores (v1.26).
+        selectionPulse.point = null
+        mapView.overlays.add(selectionPulse)
         // Paragens muito próximas agrupadas num círculo misto com as
         // cores dos operadores, como a PWA, em vez de marcadores
         // individuais sobrepostos.
@@ -489,6 +596,9 @@ fun MapScreen(
             val ringColors = ringCluster.colors.map { color ->
                 if (color == 0xFFFFFFFF.toInt()) 0xFFEF4444.toInt() else color
             }.distinct()
+            selectionPulse.point = GeoPoint(ringCluster.lat, ringCluster.lng)
+            selectionPulse.colors = ringColors
+            selectionPulse.baseRadiusDp = 19f
             val ring = Marker(mapView).apply {
                 position = GeoPoint(ringCluster.lat, ringCluster.lng)
                 setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
@@ -509,6 +619,9 @@ fun MapScreen(
                 "metro", "tmb_metro" -> 0xFFEF4444.toInt()
                 else -> operatorColorArgb(sel.type)
             }
+            selectionPulse.point = GeoPoint(sel.lat, sel.lng)
+            selectionPulse.colors = listOf(ringColor)
+            selectionPulse.baseRadiusDp = 16f
             val ring = Marker(mapView).apply {
                 position = GeoPoint(sel.lat, sel.lng)
                 setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
@@ -642,7 +755,7 @@ fun MapScreen(
     myLocation.onLocation = { loc ->
         if (pendingCenterOnFix) {
             pendingCenterOnFix = false
-            centerClose(GeoPoint(loc.latitude, loc.longitude))
+            centerClose(GeoPoint(loc.latitude, loc.longitude), sheetAnchor = null)
         }
     }
     fun centerOnMe() {
@@ -656,7 +769,7 @@ fun MapScreen(
             null
         }
         if (loc != null) {
-            centerClose(GeoPoint(loc.latitude, loc.longitude))
+            centerClose(GeoPoint(loc.latitude, loc.longitude), sheetAnchor = null)
         } else {
             pendingCenterOnFix = true
         }
@@ -799,7 +912,8 @@ fun MapScreen(
     ) {
         when {
             routeMode -> exitRouting()
-            else -> clearDestination()
+            // A folha desliza para fora e só então limpa a seleção.
+            else -> sheetDismissRequest++
         }
     }
 
@@ -838,7 +952,8 @@ fun MapScreen(
         return center.latitude to center.longitude
     }
 
-    Box(Modifier.fillMaxSize()) {
+    androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize()) {
+        val screenHeight = maxHeight
         AndroidView(factory = { mapView }, modifier = Modifier.fillMaxSize())
 
         if (!routeMode) {
@@ -859,6 +974,8 @@ fun MapScreen(
                     )
                 },
                 onOpenFavorites = onOpenFavorites,
+                store = store,
+                favoritesVersion = favoritesVersion,
                 nearPoint = { nearPointForSearch() }
             )
         } else {
@@ -880,39 +997,66 @@ fun MapScreen(
                                 .clickable { routePanelExpanded = !routePanelExpanded }
                                 .padding(vertical = 4.dp)
                         ) {
-                            Text(
-                                "◎ ${origin?.label ?: "Elige origen"}",
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                "➔ ${destination?.label ?: "Destino"}",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    TranziIcons.MyLocation,
+                                    contentDescription = "Origen",
+                                    tint = TranziColors.Blue,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.size(7.dp))
+                                Text(
+                                    origin?.label ?: "Elige origen",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Spacer(Modifier.height(3.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    TranziIcons.Place,
+                                    contentDescription = "Destino",
+                                    tint = TranziColors.BusRed,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.size(7.dp))
+                                Text(
+                                    destination?.label ?: "Destino",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
-                        Text(
-                            if (routePanelExpanded) "▴" else "▾",
-                            modifier = Modifier
-                                .clickable { routePanelExpanded = !routePanelExpanded }
-                                .padding(6.dp),
-                            fontSize = 17.sp,
-                            color = TranziColors.Blue
+                        TranziIconButton(
+                            icon = if (routePanelExpanded) {
+                                TranziIcons.ExpandLess
+                            } else {
+                                TranziIcons.ExpandMore
+                            },
+                            contentDescription = if (routePanelExpanded) {
+                                "Plegar origen y destino"
+                            } else {
+                                "Editar origen y destino"
+                            },
+                            onClick = { routePanelExpanded = !routePanelExpanded },
+                            tint = TranziColors.Blue
                         )
-                        Text(
-                            "✕",
-                            modifier = Modifier
-                                .clickable { exitRouting() }
-                                .padding(6.dp),
-                            fontSize = 17.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        TranziIconButton(
+                            icon = TranziIcons.Close,
+                            contentDescription = "Salir de la ruta",
+                            onClick = { exitRouting() },
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    if (routePanelExpanded) {
+                    AnimatedVisibility(
+                        visible = routePanelExpanded,
+                        enter = fadeIn(tween(180)) + slideInVertically(tween(220)) { -it / 4 },
+                        exit = fadeOut(tween(140)) + slideOutVertically(tween(180)) { -it / 4 }
+                    ) {
                         val d = routingData
                         if (d == null) {
                             Spacer(Modifier.height(8.dp))
@@ -937,7 +1081,7 @@ fun MapScreen(
                                     }
                                 },
                                 nearPoint = { nearPointForSearch() },
-                                extraAction = "◎ Mi ubicación" to {
+                                extraAction = "Mi ubicación" to {
                                     if (locationGranted) {
                                         origin = lastKnownLocation(context)
                                         if (origin != null) {
@@ -955,7 +1099,10 @@ fun MapScreen(
                                 Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.End
                             ) {
-                                GlassButton("⇅ Intercambiar", onClick = {
+                                GlassButton(
+                                    "Intercambiar",
+                                    icon = TranziIcons.SwapVert,
+                                    onClick = {
                                     val tmp = origin
                                     origin = destination
                                     destination = tmp
@@ -965,7 +1112,8 @@ fun MapScreen(
                                         routePanelExpanded = false
                                         computeRoutes()
                                     }
-                                })
+                                    }
+                                )
                             }
                             PlacePicker(
                                 data = d,
@@ -992,15 +1140,30 @@ fun MapScreen(
 
 
         // Botón circular de ubicación, como .locate-btn de la PWA.
-        if (!routeMode) {
+        // Acompanha a altura da folha e some quando ela está expandida.
+        val sheetOpen = destination != null || selectedCluster != null
+        val locateBottom by animateDpAsState(
+            targetValue = when {
+                !sheetOpen -> 28.dp
+                sheetAnchor == SheetAnchor.Peek -> 184.dp
+                sheetAnchor == SheetAnchor.Half -> screenHeight * 0.54f + 16.dp
+                else -> screenHeight * 0.92f + 16.dp
+            },
+            animationSpec = if (reducedMotion) tween(140) else sheetSpring(false),
+            label = "locateBottom"
+        )
+        AnimatedVisibility(
+            visible = !routeMode &&
+                !(sheetOpen && sheetAnchor == SheetAnchor.Expanded),
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(140)),
+            modifier = Modifier.align(Alignment.BottomEnd)
+        ) {
             GlassPanel(
                 modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(
-                        end = 16.dp,
-                        bottom = if (destination != null || selectedCluster != null) 340.dp else 28.dp
-                    )
-                    .size(50.dp),
+                    .padding(end = 16.dp, bottom = locateBottom)
+                    .size(50.dp)
+                    .semantics { contentDescription = "Mi ubicación" },
                 cornerRadius = 25,
                 onClick = {
                     if (locationGranted) centerOnMe()
@@ -1008,16 +1171,22 @@ fun MapScreen(
                 }
             ) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("◎", fontSize = 26.sp, color = TranziColors.Blue)
+                    Icon(
+                        TranziIcons.MyLocation,
+                        contentDescription = null,
+                        tint = TranziColors.Blue,
+                        modifier = Modifier.size(26.dp)
+                    )
                 }
             }
         }
 
-        if (loadingStops && !routeMode) {
+        RiseVisibility(
+            visible = loadingStops && !routeMode,
+            modifier = Modifier.align(Alignment.TopCenter)
+        ) {
             GlassPanel(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 92.dp),
+                modifier = Modifier.padding(top = 92.dp),
                 cornerRadius = 24
             ) {
                 Row(
@@ -1032,11 +1201,13 @@ fun MapScreen(
                 }
             }
         }
-        if (zoomHint && destination == null && selectedCluster == null && !routeMode) {
+        RiseVisibility(
+            visible = zoomHint && destination == null &&
+                selectedCluster == null && !routeMode,
+            modifier = Modifier.align(Alignment.BottomCenter)
+        ) {
             GlassPanel(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 28.dp),
+                modifier = Modifier.padding(bottom = 28.dp),
                 cornerRadius = 24
             ) {
                 Text(
@@ -1046,15 +1217,17 @@ fun MapScreen(
                 )
             }
         }
-        if (mapError != null && destination == null && selectedCluster == null && !routeMode) {
+        RiseVisibility(
+            visible = mapError != null && destination == null &&
+                selectedCluster == null && !routeMode,
+            modifier = Modifier.align(Alignment.BottomCenter)
+        ) {
             GlassPanel(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 28.dp),
+                modifier = Modifier.padding(bottom = 28.dp),
                 cornerRadius = 16
             ) {
                 Text(
-                    mapError!!,
+                    mapError ?: "",
                     Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error
@@ -1073,11 +1246,35 @@ fun MapScreen(
                     .fillMaxWidth(),
                 cornerRadius = 20
             ) {
-                Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                    // Asa + resumen: tocar pliega/despliega la hoja.
+                Column(
+                    Modifier
+                        .animateContentSize(
+                            if (reducedMotion) tween(140) else sheetSpring(false)
+                        )
+                        .padding(horizontal = 14.dp, vertical = 10.dp)
+                ) {
+                    // Cabeçalho ancorado da rota (tempo total + chegada):
+                    // tocar ou arrastar pliega/despliega os passos.
+                    var routeDragTotal by remember { mutableStateOf(0f) }
                     Row(
                         Modifier
                             .fillMaxWidth()
+                            .pointerInput(Unit) {
+                                detectVerticalDragGestures(
+                                    onDragStart = { routeDragTotal = 0f },
+                                    onDragEnd = {
+                                        when {
+                                            routeDragTotal > 60f ->
+                                                routeSheetExpanded = false
+                                            routeDragTotal < -60f ->
+                                                routeSheetExpanded = true
+                                        }
+                                    }
+                                ) { change, dragAmount ->
+                                    change.consume()
+                                    routeDragTotal += dragAmount
+                                }
+                            }
                             .clickable { routeSheetExpanded = !routeSheetExpanded }
                             .padding(vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically
@@ -1099,10 +1296,19 @@ fun MapScreen(
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.weight(1f)
                         )
-                        Text(
-                            if (routeSheetExpanded) "▾" else "▴",
-                            fontSize = 17.sp,
-                            color = TranziColors.Blue
+                        TranziIconButton(
+                            icon = if (routeSheetExpanded) {
+                                TranziIcons.ExpandMore
+                            } else {
+                                TranziIcons.ExpandLess
+                            },
+                            contentDescription = if (routeSheetExpanded) {
+                                "Plegar rutas"
+                            } else {
+                                "Desplegar rutas"
+                            },
+                            onClick = { routeSheetExpanded = !routeSheetExpanded },
+                            tint = TranziColors.Blue
                         )
                     }
                     Box(
@@ -1115,23 +1321,18 @@ fun MapScreen(
                                     .copy(alpha = 0.45f)
                             )
                     )
-                    if (routeSheetExpanded) {
+                    AnimatedVisibility(
+                        visible = routeSheetExpanded,
+                        enter = fadeIn(tween(180)) +
+                            slideInVertically(tween(220)) { it / 4 },
+                        exit = fadeOut(tween(140)) +
+                            slideOutVertically(tween(180)) { it / 4 }
+                    ) {
+                        Column {
                         Spacer(Modifier.height(10.dp))
                         when {
-                            searchingRoute && journeys.isEmpty() -> Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                CircularProgressIndicator(
-                                    Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                    color = TranziColors.Blue
-                                )
-                                Text(
-                                    "Buscando rutas…",
-                                    style = MaterialTheme.typography.bodyMedium
-                                )
-                            }
+                            searchingRoute && journeys.isEmpty() ->
+                                ArrivalSkeleton(rows = 2)
                             routeMessage != null && journeys.isEmpty() -> Text(
                                 routeMessage!!,
                                 style = MaterialTheme.typography.bodyMedium,
@@ -1145,12 +1346,14 @@ fun MapScreen(
                                         verticalArrangement = Arrangement.spacedBy(10.dp)
                                     ) {
                                         items(journeys.indices.toList()) { index ->
+                                            Box(Modifier.staggerIn(index)) {
                                             JourneyCard(
                                                 data = d,
                                                 adjusted = journeys[index],
                                                 selected = index == selectedJourney,
                                                 onSelect = { selectedJourney = index }
                                             )
+                                            }
                                         }
                                         item {
                                             Text(
@@ -1165,6 +1368,7 @@ fun MapScreen(
                                 }
                             }
                         }
+                        }
                     }
                 }
             }
@@ -1176,14 +1380,16 @@ fun MapScreen(
         // tem de mostrar sempre a seleção atual.
         if (!routeMode) {
             selectedCluster?.let { members ->
-                SelectedClusterCard(
+                SelectedClusterSheet(
                     members = members,
                     onSelectStop = { stop -> selectSingleStop(stop) },
-                    onClose = { clearDestination() },
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .imePadding()
-                        .padding(12.dp)
+                    onDismiss = { clearDestination() },
+                    dismissRequest = sheetDismissRequest,
+                    collapseRequest = sheetCollapseRequest,
+                    onAnchorChange = { anchor ->
+                        sheetAnchor = anchor
+                        offsetMapForSheet(anchor)
+                    }
                 )
             }
         }
@@ -1193,28 +1399,32 @@ fun MapScreen(
             val stop = selectedStop
             val dest = destination
             when {
-                stop != null -> SelectedStopCard(
+                stop != null -> SelectedStopSheet(
                     stop = stop,
                     store = store,
                     favoritesVersion = favoritesVersion,
                     onFavoritesChanged = onFavoritesChanged,
                     onOpenDetail = { onOpenDetail(stop) },
                     onDirections = { startRouting() },
-                    onClose = { clearDestination() },
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .imePadding()
-                        .padding(12.dp)
+                    onDismiss = { clearDestination() },
+                    dismissRequest = sheetDismissRequest,
+                    collapseRequest = sheetCollapseRequest,
+                    onAnchorChange = { anchor ->
+                        sheetAnchor = anchor
+                        offsetMapForSheet(anchor)
+                    }
                 )
-                dest != null -> DestinationCard(
+                dest != null -> DestinationSheet(
                     title = dest.label,
                     subtitle = destinationLabel,
                     onDirections = { startRouting() },
-                    onClose = { clearDestination() },
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .imePadding()
-                        .padding(12.dp)
+                    onDismiss = { clearDestination() },
+                    dismissRequest = sheetDismissRequest,
+                    collapseRequest = sheetCollapseRequest,
+                    onAnchorChange = { anchor ->
+                        sheetAnchor = anchor
+                        offsetMapForSheet(anchor)
+                    }
                 )
             }
         }
@@ -1226,14 +1436,41 @@ private fun MapSearchOverlay(
     onStopChosen: (Stop) -> Unit,
     onPlaceChosen: (TranziApi.PlaceResult) -> Unit,
     onOpenFavorites: () -> Unit = {},
+    store: FavoritesStore,
+    favoritesVersion: Int,
     nearPoint: () -> Pair<Double, Double>? = { null }
 ) {
+    val context = LocalContext.current
     val keyboard = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
+    val recentsStore = remember { RecentStopsStore(context) }
     var query by remember { mutableStateOf("") }
     var results by remember { mutableStateOf<List<Stop>>(emptyList()) }
     var places by remember { mutableStateOf<List<TranziApi.PlaceResult>>(emptyList()) }
     var searching by remember { mutableStateOf(false) }
+    var focused by remember { mutableStateOf(false) }
+    // Última consulta concluída em cada fonte, para o estado vazio
+    // só aparecer quando ambas terminaram (sem piscar a meio).
+    var stopsDoneFor by remember { mutableStateOf("") }
+    var placesDoneFor by remember { mutableStateOf("") }
+    var recentsVersion by remember { mutableStateOf(0) }
+    val favorites = remember(favoritesVersion) { store.favorites() }
+    val recents = remember(recentsVersion) {
+        recentsStore.recents().filterNot { recent ->
+            favorites.any { it.id == recent.id && it.type == recent.type }
+        }
+    }
+
+    fun chooseStop(stop: Stop) {
+        recentsStore.add(stop)
+        recentsVersion++
+        keyboard?.hide()
+        focusManager.clearFocus()
+        query = ""
+        results = emptyList()
+        places = emptyList()
+        onStopChosen(stop)
+    }
 
     LaunchedEffect(query) {
         if (query.trim().length < 2) {
@@ -1251,14 +1488,19 @@ private fun MapSearchOverlay(
             results = emptyList()
         } finally {
             searching = false
+            stopsDoneFor = query
         }
     }
     // Lugares/direcciones de OpenStreetMap (Nominatim), como la web.
     LaunchedEffect(query) {
         places = emptyList()
-        if (query.trim().length < 3) return@LaunchedEffect
+        if (query.trim().length < 3) {
+            placesDoneFor = query
+            return@LaunchedEffect
+        }
         TranziApi.parseCoordinates(query)?.let {
             places = listOf(it)
+            placesDoneFor = query
             return@LaunchedEffect
         }
         delay(450) // debounce: Nominatim pide máximo 1 petición/segundo
@@ -1269,8 +1511,16 @@ private fun MapSearchOverlay(
             throw e
         } catch (e: Exception) {
             places = emptyList()
+        } finally {
+            placesDoneFor = query
         }
     }
+
+    val showSuggestions = focused && query.isBlank() &&
+        (favorites.isNotEmpty() || recents.isNotEmpty())
+    val showResults = query.trim().length >= 2 &&
+        (results.isNotEmpty() || places.isNotEmpty() || searching ||
+            (stopsDoneFor == query && placesDoneFor == query))
 
     Column(modifier.fillMaxWidth()) {
         GlassSearchField(
@@ -1278,6 +1528,7 @@ private fun MapSearchOverlay(
             onQueryChange = { query = it },
             placeholder = "Buscar destino (parada, lugar, dirección…)",
             searching = searching,
+            onFocusChange = { focused = it },
             leading = {
                 Image(
                     painter = painterResource(R.drawable.ic_tranzi_logo),
@@ -1287,122 +1538,196 @@ private fun MapSearchOverlay(
                         .clip(RoundedCornerShape(9.dp))
                 )
             },
-            // Favoritos en la barra superior (sin menú inferior).
+            // Favoritos en la barra superior (sin menú inferior);
+            // com o campo focado, «Cancelar» fecha sugestões/teclado.
             trailing = {
-                Text(
-                    "★",
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .clickable {
+                if (focused) {
+                    Text(
+                        "Cancelar",
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
+                                query = ""
+                                results = emptyList()
+                                places = emptyList()
+                                keyboard?.hide()
+                                focusManager.clearFocus()
+                            }
+                            .padding(horizontal = 10.dp, vertical = 14.dp),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = TranziColors.Blue
+                    )
+                } else {
+                    TranziIconButton(
+                        icon = TranziIcons.Star,
+                        contentDescription = "Favoritos",
+                        onClick = {
                             keyboard?.hide()
                             focusManager.clearFocus()
                             onOpenFavorites()
-                        }
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                    fontSize = 22.sp,
-                    color = TranziColors.StarAmber
-                )
+                        },
+                        tint = TranziColors.StarAmber,
+                        iconSize = 24.dp
+                    )
+                }
             }
         )
-        if (results.isNotEmpty() || places.isNotEmpty()) {
-            Spacer(Modifier.height(8.dp))
-            GlassPanel(Modifier.fillMaxWidth(), cornerRadius = 16) {
-                LazyColumn(Modifier.heightIn(max = 380.dp)) {
-                    items(results, key = { "${it.type}-${it.id}" }) { stop ->
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    keyboard?.hide()
-                                    focusManager.clearFocus()
-                                    query = ""
-                                    results = emptyList()
-                                    places = emptyList()
-                                    onStopChosen(stop)
-                                }
-                                .padding(horizontal = 16.dp, vertical = 11.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Box(
+
+        // Sugestões ao focar, antes de escrever: favoritos em chips
+        // e recentes em lista (v1.26).
+        AnimatedVisibility(
+            visible = showSuggestions,
+            enter = fadeIn(tween(180)) + slideInVertically(tween(220)) { -it / 4 },
+            exit = fadeOut(tween(140)) + slideOutVertically(tween(180)) { -it / 4 }
+        ) {
+            Column {
+                Spacer(Modifier.height(8.dp))
+                GlassPanel(Modifier.fillMaxWidth(), cornerRadius = 16) {
+                    Column(Modifier.padding(vertical = 10.dp)) {
+                        if (favorites.isNotEmpty()) {
+                            SearchSectionHeader("FAVORITOS")
+                            Row(
                                 Modifier
-                                    .size(10.dp)
-                                    .clip(CircleShape)
-                                    .background(TranziColors.modeColor(stop.type))
-                            )
-                            Column(
-                                Modifier
-                                    .weight(1f)
-                                    .padding(start = 12.dp)
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Text(
-                                    stop.name,
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    buildString {
-                                        append(stop.typeLabel)
-                                        if (stop.lines.isNotEmpty()) {
-                                            append(" · ")
-                                            append(stop.lines.take(6).joinToString(" "))
-                                        }
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                favorites.forEach { stop ->
+                                    Row(
+                                        Modifier
+                                            .heightIn(min = 48.dp)
+                                            .clip(RoundedCornerShape(24.dp))
+                                            .background(
+                                                TranziColors.StarAmber
+                                                    .copy(alpha = 0.16f)
+                                            )
+                                            .clickable { chooseStop(stop) }
+                                            .padding(
+                                                horizontal = 14.dp,
+                                                vertical = 10.dp
+                                            ),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            TranziIcons.Star,
+                                            contentDescription = null,
+                                            tint = TranziColors.StarAmber,
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                        Spacer(Modifier.size(7.dp))
+                                        Text(
+                                            stop.name,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (recents.isNotEmpty()) {
+                            SearchSectionHeader("RECIENTES")
+                            recents.forEachIndexed { index, stop ->
+                                SearchStopRow(
+                                    stop = stop,
+                                    index = index,
+                                    leadingIcon = TranziIcons.History,
+                                    onClick = { chooseStop(stop) }
                                 )
                             }
                         }
                     }
-                    if (places.isNotEmpty()) {
-                        item {
-                            Text(
-                                "LUGARES · OPENSTREETMAP",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(
-                                    horizontal = 16.dp, vertical = 8.dp
-                                )
-                            )
-                        }
-                        items(places) { place ->
-                            Row(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        keyboard?.hide()
-                                        focusManager.clearFocus()
-                                        query = ""
-                                        results = emptyList()
-                                        places = emptyList()
-                                        onPlaceChosen(place)
+                }
+            }
+        }
+
+        AnimatedVisibility(
+            visible = showResults,
+            enter = fadeIn(tween(180)) + slideInVertically(tween(220)) { -it / 4 },
+            exit = fadeOut(tween(140)) + slideOutVertically(tween(180)) { -it / 4 }
+        ) {
+            Column {
+                Spacer(Modifier.height(8.dp))
+                GlassPanel(Modifier.fillMaxWidth(), cornerRadius = 16) {
+                    if (searching && results.isEmpty() && places.isEmpty()) {
+                        ArrivalSkeleton(
+                            rows = 2,
+                            modifier = Modifier.padding(16.dp)
+                        )
+                    } else if (results.isEmpty() && places.isEmpty()) {
+                        EmptyState(
+                            icon = TranziIcons.Search,
+                            title = "Sin resultados para «${query.trim()}»",
+                            subtitle = "Prueba con otra parada, lugar o dirección"
+                        )
+                    } else {
+                        LazyColumn(Modifier.heightIn(max = 420.dp)) {
+                            if (results.isNotEmpty()) {
+                                item { SearchSectionHeader("PARADAS") }
+                                items(
+                                    results,
+                                    key = { "stop-${it.type}-${it.id}" }
+                                ) { stop ->
+                                    SearchStopRow(
+                                        stop = stop,
+                                        index = results.indexOf(stop),
+                                        onClick = { chooseStop(stop) }
+                                    )
+                                }
+                            }
+                            if (places.isNotEmpty()) {
+                                item { SearchSectionHeader("LUGARES · OPENSTREETMAP") }
+                                items(
+                                    places,
+                                    key = { "place-${it.lat}-${it.lng}-${it.name}" }
+                                ) { place ->
+                                    Row(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 56.dp)
+                                            .staggerIn(places.indexOf(place))
+                                            .clickable {
+                                                keyboard?.hide()
+                                                focusManager.clearFocus()
+                                                query = ""
+                                                results = emptyList()
+                                                places = emptyList()
+                                                onPlaceChosen(place)
+                                            }
+                                            .padding(
+                                                horizontal = 16.dp,
+                                                vertical = 11.dp
+                                            ),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            TranziIcons.Place,
+                                            contentDescription = null,
+                                            tint = TranziColors.BusRed,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                        Column(
+                                            Modifier
+                                                .weight(1f)
+                                                .padding(start = 12.dp)
+                                        ) {
+                                            Text(
+                                                place.name,
+                                                style = MaterialTheme.typography.bodyLarge,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                place.displayName,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme
+                                                    .onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
                                     }
-                                    .padding(horizontal = 16.dp, vertical = 11.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text("📍", fontSize = 16.sp)
-                                Column(
-                                    Modifier
-                                        .weight(1f)
-                                        .padding(start = 12.dp)
-                                ) {
-                                    Text(
-                                        place.name,
-                                        style = MaterialTheme.typography.bodyLarge,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        place.displayName,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
                                 }
                             }
                         }
@@ -1413,19 +1738,109 @@ private fun MapSearchOverlay(
     }
 }
 
-/** Tarjeta del destino (lugar OSM) centrado en el mapa, a confirmar. */
 @Composable
-private fun DestinationCard(
+private fun SearchSectionHeader(text: String) {
+    Text(
+        text,
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp)
+    )
+}
+
+/** Linha de paragem na pesquisa: ponto do modo, nome, tipo e chips de linha. */
+@Composable
+private fun SearchStopRow(
+    stop: Stop,
+    index: Int,
+    leadingIcon: androidx.compose.ui.graphics.vector.ImageVector? = null,
+    onClick: () -> Unit
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 56.dp)
+            .staggerIn(index)
+            .clickable { onClick() }
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (leadingIcon != null) {
+            Icon(
+                leadingIcon,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(19.dp)
+            )
+        } else {
+            Box(
+                Modifier
+                    .size(10.dp)
+                    .clip(CircleShape)
+                    .background(TranziColors.modeColor(stop.type))
+            )
+        }
+        Column(
+            Modifier
+                .weight(1f)
+                .padding(start = 12.dp)
+        ) {
+            Text(
+                stop.name,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                stop.typeLabel,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (stop.lines.isNotEmpty()) {
+                Spacer(Modifier.height(6.dp))
+                LineBadges(stop.lines, stop.type, max = 6)
+            }
+        }
+        Icon(
+            TranziIcons.ChevronRight,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(20.dp)
+        )
+    }
+}
+
+/** Folha do destino (lugar OSM) centrado no mapa, a confirmar. */
+@Composable
+private fun DestinationSheet(
     title: String,
     subtitle: String?,
     onDirections: () -> Unit,
-    onClose: () -> Unit,
-    modifier: Modifier = Modifier
+    onDismiss: () -> Unit,
+    dismissRequest: Int,
+    collapseRequest: Int,
+    onAnchorChange: (SheetAnchor) -> Unit
 ) {
-    GlassPanel(modifier.fillMaxWidth(), cornerRadius = 20) {
-        Column(Modifier.padding(18.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("📍", fontSize = 22.sp)
+    DraggableSheet(
+        resetKey = "dest-$title",
+        dismissRequest = dismissRequest,
+        collapseRequest = collapseRequest,
+        onAnchorChange = onAnchorChange,
+        onDismiss = onDismiss,
+        header = { _, dismiss ->
+            Row(
+                Modifier.padding(start = 18.dp, end = 8.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    TranziIcons.Place,
+                    contentDescription = null,
+                    tint = TranziColors.BusRed,
+                    modifier = Modifier.size(26.dp)
+                )
                 Spacer(Modifier.size(10.dp))
                 Column(Modifier.weight(1f)) {
                     Text(
@@ -1445,35 +1860,54 @@ private fun DestinationCard(
                         )
                     }
                 }
-                Text(
-                    "✕",
-                    modifier = Modifier
-                        .clickable { onClose() }
-                        .padding(6.dp),
-                    fontSize = 17.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                TranziIconButton(
+                    icon = TranziIcons.Close,
+                    contentDescription = "Cerrar destino",
+                    onClick = dismiss,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            Spacer(Modifier.height(14.dp))
+        },
+        footer = {
             PrimaryButton(
-                text = "➔ Cómo llegar",
+                text = "Cómo llegar",
+                icon = TranziIcons.Directions,
                 onClick = onDirections,
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp, vertical = 14.dp)
             )
         }
+    ) {
+        Text(
+            "Destino marcado en el mapa. Toca «Cómo llegar» para ver " +
+                "las rutas en transporte público hasta aquí.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp)
+        )
     }
 }
 
+/**
+ * Folha de paragem arrastável com três alturas (v1.26): espreitar =
+ * nome + próxima chegada; média = 4 chegadas + botões fixos no
+ * fundo; expandida = todas as chegadas e linhas (substitui a ida ao
+ * detalhe no caso comum). Chegadas refrescam a cada 30 s para a ETA
+ * rolar ao vivo.
+ */
 @Composable
-private fun SelectedStopCard(
+private fun SelectedStopSheet(
     stop: Stop,
     store: FavoritesStore,
     favoritesVersion: Int,
     onFavoritesChanged: () -> Unit,
     onOpenDetail: () -> Unit,
     onDirections: () -> Unit,
-    onClose: () -> Unit,
-    modifier: Modifier = Modifier
+    onDismiss: () -> Unit,
+    dismissRequest: Int,
+    collapseRequest: Int,
+    onAnchorChange: (SheetAnchor) -> Unit
 ) {
     val context = LocalContext.current
     var arrivals by remember(stop.id, stop.type) { mutableStateOf<List<Arrival>>(emptyList()) }
@@ -1485,24 +1919,42 @@ private fun SelectedStopCard(
     var inWidget by remember(stop.id, stop.type, favoritesVersion) {
         mutableStateOf(store.isInWidget(stop))
     }
+    var reloadTick by remember(stop.id, stop.type) { mutableStateOf(0) }
 
-    LaunchedEffect(stop.id, stop.type) {
-        loading = true
-        try {
-            arrivals = TranziApi.arrivals(stop)
-            error = null
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            error = e.message
-        } finally {
-            loading = false
+    LaunchedEffect(stop.id, stop.type, reloadTick) {
+        // Backoff em erro (30 s sucesso; 60/120 s a falhar) para não
+        // martelar a EMT quando ela não responde nesta rede. O delay
+        // é cancelável: fechar/trocar de paragem cancela o ciclo.
+        var consecutiveErrors = 0
+        while (true) {
+            try {
+                arrivals = TranziApi.arrivals(stop)
+                error = null
+                consecutiveErrors = 0
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                consecutiveErrors++
+                // Em refrescos, mantém as últimas chegadas visíveis.
+                if (arrivals.isEmpty()) error = e.message
+            } finally {
+                loading = false
+            }
+            delay(TranziApi.refreshDelayMs(consecutiveErrors))
         }
     }
 
-    GlassPanel(modifier.fillMaxWidth(), cornerRadius = 20) {
-        Column(Modifier.padding(18.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+    DraggableSheet(
+        resetKey = "stop-${stop.type}-${stop.id}",
+        dismissRequest = dismissRequest,
+        collapseRequest = collapseRequest,
+        onAnchorChange = onAnchorChange,
+        onDismiss = onDismiss,
+        header = { _, dismiss ->
+            Row(
+                Modifier.padding(start = 18.dp, end = 8.dp, bottom = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Column(Modifier.weight(1f)) {
                     Text(
                         stop.name,
@@ -1520,48 +1972,22 @@ private fun SelectedStopCard(
                     onFavoritesChanged()
                     TranziWidgetProvider.requestUpdate(context)
                 }, sizeSp = 28)
-                Text(
-                    "✕",
-                    modifier = Modifier
-                        .clickable { onClose() }
-                        .padding(6.dp),
-                    fontSize = 17.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                TranziIconButton(
+                    icon = TranziIcons.Close,
+                    contentDescription = "Cerrar parada",
+                    onClick = dismiss,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-
-            Spacer(Modifier.height(12.dp))
-            when {
-                loading -> Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    CircularProgressIndicator(
-                        Modifier.size(16.dp), strokeWidth = 2.dp, color = TranziColors.Blue
-                    )
-                    Text("Cargando tiempos…", style = MaterialTheme.typography.bodyMedium)
-                }
-                error != null -> Text(
-                    error!!,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.error
-                )
-                arrivals.isEmpty() -> Text(
-                    "Sin llegadas previstas ahora mismo.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                else -> Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                    arrivals.take(4).forEach { arrival ->
-                        ArrivalRow(arrival, stop.type)
-                    }
-                }
-            }
-
-            Spacer(Modifier.height(14.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        },
+        footer = {
+            Row(
+                Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 PrimaryButton(
-                    text = "➔ Cómo llegar",
+                    text = "Cómo llegar",
+                    icon = TranziIcons.Directions,
                     onClick = onDirections,
                     modifier = Modifier.weight(1f)
                 )
@@ -1570,7 +1996,8 @@ private fun SelectedStopCard(
                     onClick = onOpenDetail
                 )
                 GlassButton(
-                    text = if (inWidget) "▦ En widget" else "▦ Widget",
+                    text = if (inWidget) "En widget" else "Widget",
+                    icon = TranziIcons.Widgets,
                     active = inWidget,
                     onClick = {
                         if (!isFavorite) { store.ensureFavorite(stop); isFavorite = true }
@@ -1581,22 +2008,102 @@ private fun SelectedStopCard(
                 )
             }
         }
+    ) { anchor ->
+        val maxRows = when (anchor) {
+            SheetAnchor.Peek -> 1
+            SheetAnchor.Half -> 4
+            SheetAnchor.Expanded -> arrivals.size
+        }
+        when {
+            loading && arrivals.isEmpty() -> ArrivalSkeleton(
+                rows = if (anchor == SheetAnchor.Peek) 1 else 3,
+                modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp)
+            )
+            error != null && arrivals.isEmpty() -> Column(
+                Modifier.padding(horizontal = 18.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    error!!,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.error
+                )
+                if (stop.type == "bus") {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "No se han podido cargar los tiempos de EMT. " +
+                            "Si estás con WiFi fuera de España, prueba " +
+                            "con datos móviles.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                GlassButton(
+                    text = "Reintentar",
+                    icon = TranziIcons.Refresh,
+                    onClick = {
+                        loading = true
+                        error = null
+                        reloadTick++
+                    }
+                )
+            }
+            arrivals.isEmpty() -> EmptyState(
+                icon = TranziIcons.Schedule,
+                title = "Sin llegadas previstas ahora mismo",
+                subtitle = if (stop.lines.isNotEmpty()) {
+                    "Líneas ${stop.lines.take(6).joinToString(", ")} · " +
+                        "vuelve a intentarlo en unos minutos"
+                } else {
+                    "Vuelve a intentarlo en unos minutos"
+                }
+            )
+            else -> LazyColumn(
+                Modifier.padding(horizontal = 18.dp),
+                verticalArrangement = Arrangement.spacedBy(7.dp),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                    vertical = 8.dp
+                )
+            ) {
+                if (anchor == SheetAnchor.Expanded && stop.lines.isNotEmpty()) {
+                    item {
+                        Column {
+                            LineBadges(stop.lines, stop.type, max = 12)
+                            Spacer(Modifier.height(10.dp))
+                        }
+                    }
+                }
+                items(
+                    arrivals.take(maxRows).withIndex().toList(),
+                    key = { (index, arrival) ->
+                        "${arrival.line}|${arrival.destination}|$index"
+                    }
+                ) { (index, arrival) ->
+                    ArrivalRow(arrival, stop.type, Modifier.staggerIn(index))
+                }
+            }
+        }
     }
 }
 
 /**
- * Folha de um grupo misto selecionado: pede as chegadas a CADA paragem
- * do grupo (cada uma ao seu operador, em paralelo) e mostra-as
- * agregadas e etiquetadas por operador. Falha de um operador não
- * esconde as chegadas dos outros. Tocar numa paragem da lista
- * seleciona-a individualmente (Cómo llegar / favoritos / detalle).
+ * Folha de um grupo misto selecionado, na mesma folha arrastável:
+ * pede as chegadas a CADA paragem do grupo (cada uma ao seu
+ * operador, em paralelo) e mostra-as agregadas e etiquetadas por
+ * operador, com cabeçalho ancorado. Falha de um operador não esconde
+ * as chegadas dos outros. Tocar numa paragem da lista seleciona-a
+ * individualmente (Cómo llegar / favoritos / detalle). Refresca a
+ * cada 45 s mantendo os dados anteriores visíveis.
  */
 @Composable
-private fun SelectedClusterCard(
+private fun SelectedClusterSheet(
     members: List<Stop>,
     onSelectStop: (Stop) -> Unit,
-    onClose: () -> Unit,
-    modifier: Modifier = Modifier
+    onDismiss: () -> Unit,
+    dismissRequest: Int,
+    collapseRequest: Int,
+    onAnchorChange: (SheetAnchor) -> Unit
 ) {
     val membersKey = members.joinToString(",") { "${it.type}-${it.id}" }
     var results by remember(membersKey) {
@@ -1604,19 +2111,21 @@ private fun SelectedClusterCard(
     }
 
     LaunchedEffect(membersKey) {
-        results = null
-        results = coroutineScope {
-            members.map { stop ->
-                async {
-                    stop to try {
-                        Result.success(TranziApi.arrivals(stop))
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        Result.failure(e)
+        while (true) {
+            results = coroutineScope {
+                members.map { stop ->
+                    async {
+                        stop to try {
+                            Result.success(TranziApi.arrivals(stop))
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Result.failure(e)
+                        }
                     }
-                }
-            }.awaitAll()
+                }.awaitAll()
+            }
+            delay(45_000)
         }
     }
 
@@ -1632,9 +2141,17 @@ private fun SelectedClusterCard(
     }
     val failures = results?.filter { it.second.isFailure } ?: emptyList()
 
-    GlassPanel(modifier.fillMaxWidth(), cornerRadius = 20) {
-        Column(Modifier.padding(18.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+    DraggableSheet(
+        resetKey = "cluster-$membersKey",
+        dismissRequest = dismissRequest,
+        collapseRequest = collapseRequest,
+        onAnchorChange = onAnchorChange,
+        onDismiss = onDismiss,
+        header = { _, dismiss ->
+            Row(
+                Modifier.padding(start = 18.dp, end = 8.dp, bottom = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Column(Modifier.weight(1f)) {
                     Text(
                         title,
@@ -1652,111 +2169,52 @@ private fun SelectedClusterCard(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                Text(
-                    "✕",
-                    modifier = Modifier
-                        .clickable { onClose() }
-                        .padding(6.dp),
-                    fontSize = 17.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                TranziIconButton(
+                    icon = TranziIcons.Close,
+                    contentDescription = "Cerrar grupo de paradas",
+                    onClick = dismiss,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-
-            Spacer(Modifier.height(12.dp))
-            when {
-                results == null -> Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    CircularProgressIndicator(
-                        Modifier.size(16.dp), strokeWidth = 2.dp,
-                        color = TranziColors.Blue
-                    )
-                    Text(
-                        "Cargando tiempos de todas las paradas…",
-                        style = MaterialTheme.typography.bodyMedium
-                    )
-                }
-                aggregated.isNullOrEmpty() && failures.isEmpty() -> Text(
-                    "Sin llegadas previstas ahora mismo.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                else -> LazyColumn(
-                    Modifier.heightIn(max = 300.dp),
-                    verticalArrangement = Arrangement.spacedBy(7.dp)
-                ) {
-                    items(aggregated.orEmpty().take(8)) { stopArrival ->
-                        Column {
-                            Text(
-                                buildString {
-                                    append(stopArrival.stop.typeLabel)
-                                    if (stopArrival.stop.name != title) {
-                                        append(" · ")
-                                        append(stopArrival.stop.name)
-                                    }
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            ArrivalRow(
-                                stopArrival.arrival, stopArrival.stop.type
-                            )
-                        }
-                    }
-                    items(failures, key = { "${it.first.type}-${it.first.id}" }) {
-                        (stop, result) ->
-                        Text(
-                            "${stop.typeLabel}: " +
-                                (result.exceptionOrNull()?.message
-                                    ?: "sin respuesta ahora mismo"),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error
-                        )
-                    }
-                }
-            }
-
-            Spacer(Modifier.height(12.dp))
-            Text(
-                "ELEGIR PARADA",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+        }
+    ) { anchor ->
+        val maxRows = when (anchor) {
+            SheetAnchor.Peek -> 1
+            SheetAnchor.Half -> 8
+            SheetAnchor.Expanded -> aggregated?.size ?: 0
+        }
+        when {
+            results == null -> ArrivalSkeleton(
+                rows = if (anchor == SheetAnchor.Peek) 1 else 3,
+                modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp)
             )
-            members.forEach { stop ->
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clickable { onSelectStop(stop) }
-                        .padding(horizontal = 6.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(
-                        Modifier
-                            .size(12.dp)
-                            .clip(CircleShape)
-                            .background(TranziColors.modeColor(stop.type))
-                    )
-                    Column(
-                        Modifier
-                            .weight(1f)
-                            .padding(start = 12.dp)
-                    ) {
-                        Text(
-                            stop.name,
-                            style = MaterialTheme.typography.bodyLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+            aggregated.isNullOrEmpty() && failures.isEmpty() -> EmptyState(
+                icon = TranziIcons.Schedule,
+                title = "Sin llegadas previstas ahora mismo",
+                subtitle = "Vuelve a intentarlo en unos minutos"
+            )
+            else -> LazyColumn(
+                Modifier.padding(horizontal = 18.dp),
+                verticalArrangement = Arrangement.spacedBy(7.dp),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                    vertical = 8.dp
+                )
+            ) {
+                items(
+                    aggregated.orEmpty().take(maxRows).withIndex().toList(),
+                    key = { (index, stopArrival) ->
+                        "${stopArrival.stop.type}-${stopArrival.stop.id}|" +
+                            "${stopArrival.arrival.line}|" +
+                            "${stopArrival.arrival.destination}|$index"
+                    }
+                ) { (index, stopArrival) ->
+                    Column(Modifier.staggerIn(index)) {
                         Text(
                             buildString {
-                                append(stop.typeLabel)
-                                if (stop.lines.isNotEmpty()) {
+                                append(stopArrival.stop.typeLabel)
+                                if (stopArrival.stop.name != title) {
                                     append(" · ")
-                                    append(stop.lines.take(8).joinToString(" "))
+                                    append(stopArrival.stop.name)
                                 }
                             },
                             style = MaterialTheme.typography.bodySmall,
@@ -1764,12 +2222,82 @@ private fun SelectedClusterCard(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                        ArrivalRow(
+                            stopArrival.arrival, stopArrival.stop.type
+                        )
                     }
+                }
+                items(failures, key = { "fail-${it.first.type}-${it.first.id}" }) {
+                    (stop, result) ->
                     Text(
-                        "›",
-                        fontSize = 20.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        "${stop.typeLabel}: " +
+                            (result.exceptionOrNull()?.message
+                                ?: "sin respuesta ahora mismo"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
                     )
+                }
+                if (anchor != SheetAnchor.Peek) {
+                    item {
+                        Text(
+                            "ELEGIR PARADA",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 10.dp, bottom = 2.dp)
+                        )
+                    }
+                    items(
+                        members,
+                        key = { "member-${it.type}-${it.id}" }
+                    ) { stop ->
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 56.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { onSelectStop(stop) }
+                                .padding(horizontal = 6.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                Modifier
+                                    .size(12.dp)
+                                    .clip(CircleShape)
+                                    .background(TranziColors.modeColor(stop.type))
+                            )
+                            Column(
+                                Modifier
+                                    .weight(1f)
+                                    .padding(start = 12.dp)
+                            ) {
+                                Text(
+                                    stop.name,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    stop.typeLabel,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme
+                                        .onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (stop.lines.isNotEmpty()) {
+                                    Spacer(Modifier.height(6.dp))
+                                    LineBadges(stop.lines, stop.type, max = 6)
+                                }
+                            }
+                            Icon(
+                                TranziIcons.ChevronRight,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
                 }
             }
         }

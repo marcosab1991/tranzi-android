@@ -1,0 +1,1 @@
+Motion redesign: stops open in a draggable sheet with three heights, live arrivals with animated ETAs, search with favourites and recents, favourites as a sheet over the map with live arrivals and swipe to remove, vector icons and route steps with progress. Respects the system reduced-motion setting.

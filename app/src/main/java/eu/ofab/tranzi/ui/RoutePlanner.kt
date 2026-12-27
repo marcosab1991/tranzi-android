@@ -28,7 +28,15 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -65,6 +73,7 @@ import kotlinx.coroutines.withContext
 import java.text.Normalizer
 import java.time.LocalDate
 import java.time.LocalTime
+import kotlin.math.roundToInt
 
 /** Caché del planificador local: cargar routing.bin una sola vez por proceso. */
 object RoutingHolder {
@@ -171,15 +180,26 @@ fun PlacePicker(
                 modifier = Modifier.weight(1f)
             )
             if (extraAction != null) {
-                Text(
-                    extraAction.first,
-                    modifier = Modifier
+                Row(
+                    Modifier
                         .clip(RoundedCornerShape(8.dp))
                         .clickable { extraAction.second() }
-                        .padding(6.dp),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = TranziColors.Blue
-                )
+                        .padding(horizontal = 8.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        TranziIcons.MyLocation,
+                        contentDescription = null,
+                        tint = TranziColors.Blue,
+                        modifier = Modifier.size(17.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        extraAction.first,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = TranziColors.Blue
+                    )
+                }
             }
         }
         Spacer(Modifier.height(6.dp))
@@ -201,11 +221,13 @@ fun PlacePicker(
                         .verticalScroll(rememberScrollState())
                         .padding(vertical = 4.dp)
                 ) {
-                    results.forEach { stopIdx ->
+                    results.forEachIndexed { index, stopIdx ->
                         val stop = data.stops[stopIdx]
                         Row(
                             Modifier
                                 .fillMaxWidth()
+                                .heightIn(min = 52.dp)
+                                .staggerIn(index)
                                 .clickable {
                                     val text = stopLabel(data, stopIdx)
                                     query = text
@@ -245,10 +267,12 @@ fun PlacePicker(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
                         )
-                        places.forEach { place ->
+                        places.forEachIndexed { index, place ->
                             Row(
                                 Modifier
                                     .fillMaxWidth()
+                                    .heightIn(min = 52.dp)
+                                    .staggerIn(index)
                                     .clickable {
                                         query = place.name
                                         onChoice(
@@ -258,7 +282,12 @@ fun PlacePicker(
                                     .padding(horizontal = 14.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text("📍", fontSize = 15.sp)
+                                Icon(
+                                    TranziIcons.Place,
+                                    contentDescription = null,
+                                    tint = TranziColors.BusRed,
+                                    modifier = Modifier.size(19.dp)
+                                )
                                 Spacer(Modifier.width(10.dp))
                                 Column(Modifier.weight(1f)) {
                                     Text(
@@ -384,6 +413,8 @@ private suspend fun liveArrivalsForLeg(
                     LineColors.normalize(it.line) == LineColors.normalize(route.shortName)
             }
             .map { LiveAdjust.LiveArrival(it.destination, it.seconds ?: it.etaMinutes * 60) }
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
         null
     }
@@ -450,10 +481,12 @@ suspend fun computeJourneys(
 }
 
 /**
- * Tarjeta de una ruta en la hoja inferior del mapa: resumen siempre
- * visible (horas, duración, líneas, metros a pie) y, si está seleccionada,
- * el detalle por tramos. Tocar otra tarjeta la selecciona y el mapa
- * redibuja esa ruta.
+ * Tarjeta de una ruta en la hoja inferior del mapa: cabeçalho
+ * ancorado sempre visível (horas, duração, chips de linha por troço,
+ * metros a pé) que expande para os passos quando selecionada
+ * (padrão Apple Maps, v1.26), com progresso da viagem e troço atual
+ * destacado. Tocar outra tarjeta la selecciona y el mapa redibuja
+ * esa ruta.
  */
 @Composable
 fun JourneyCard(
@@ -463,12 +496,32 @@ fun JourneyCard(
     onSelect: () -> Unit
 ) {
     val journey = adjusted.journey
+    val reduced = LocalReducedMotion.current
+    val nowSec = remember(selected, adjusted.departSec) {
+        LocalTime.now().toSecondOfDay()
+    }
+    // Progresso da viagem selecionada (0 antes de sair, 1 ao chegar).
+    val totalSec = (adjusted.arriveSec - adjusted.departSec).coerceAtLeast(1)
+    val progressTarget = ((nowSec - adjusted.departSec).toFloat() / totalSec)
+        .coerceIn(0f, 1f)
+    val progress by animateFloatAsState(
+        targetValue = if (selected) progressTarget else 0f,
+        animationSpec = tween(if (reduced) 140 else 500),
+        label = "journeyProgress"
+    )
     GlassPanel(
         Modifier.fillMaxWidth(),
         cornerRadius = 16,
         onClick = onSelect
     ) {
-        Column(Modifier.padding(14.dp)) {
+        Column(
+            Modifier
+                .animateContentSize(
+                    if (reduced) tween(140) else sheetSpring(false)
+                )
+                .padding(14.dp)
+        ) {
+            // Cabeçalho ancorado: tempo total + chegada.
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     "${hhmm(adjusted.departSec)} → ${hhmm(adjusted.arriveSec)}",
@@ -483,10 +536,33 @@ fun JourneyCard(
                         journey.transfers == 0 -> " · directo"
                         journey.transfers == 1 -> " · 1 transbordo"
                         else -> " · ${journey.transfers} transbordos"
-                    } + " · 🚶 ${journey.walkMeters} m",
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = TranziColors.EtaGreen,
                     fontWeight = FontWeight.SemiBold
+                )
+                Spacer(Modifier.width(6.dp))
+                Icon(
+                    TranziIcons.DirectionsWalk,
+                    contentDescription = "A pie",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(17.dp)
+                )
+                Text(
+                    " ${journey.walkMeters} m",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Icon(
+                    if (selected) TranziIcons.ExpandLess
+                    else TranziIcons.ExpandMore,
+                    contentDescription = if (selected) {
+                        "Pasos de la ruta visibles"
+                    } else {
+                        "Toca para ver los pasos"
+                    },
+                    tint = TranziColors.Blue,
+                    modifier = Modifier.size(20.dp)
                 )
             }
             // Secuencia de líneas del viaje, como en Google Maps.
@@ -500,10 +576,11 @@ fun JourneyCard(
                     val leg = adjustedLeg.leg
                     if (leg.kind != Raptor.LegKind.RIDE) return@forEach
                     if (!first) {
-                        Text(
-                            "›",
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            fontWeight = FontWeight.Bold
+                        Icon(
+                            TranziIcons.ChevronRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(15.dp)
                         )
                     }
                     first = false
@@ -516,78 +593,181 @@ fun JourneyCard(
                     )
                 }
                 if (adjusted.maxDelaySec >= LiveAdjust.MIN_DELAY_SEC) {
+                    Icon(
+                        TranziIcons.Warning,
+                        contentDescription = null,
+                        tint = Color(0xFFF59E0B),
+                        modifier = Modifier.size(16.dp)
+                    )
                     Text(
-                        "⚠ +${(adjusted.maxDelaySec + 30) / 60} min en vivo",
+                        "+${(adjusted.maxDelaySec + 30) / 60} min en vivo",
                         style = MaterialTheme.typography.bodySmall,
                         color = Color(0xFFF59E0B),
                         fontWeight = FontWeight.SemiBold
                     )
                 }
             }
-            if (selected) {
-                adjusted.warnings.forEach { warning ->
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        warning,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color(0xFFF59E0B)
-                    )
-                }
-                Spacer(Modifier.height(10.dp))
-                adjusted.legs.forEach { adjustedLeg ->
-                    val leg = adjustedLeg.leg
-                    Row(
+            // Progresso do troço/viagem atual, só na rota selecionada
+            // e depois de a viagem começar.
+            AnimatedVisibility(
+                visible = selected && progressTarget > 0f,
+                enter = fadeIn(tween(180)),
+                exit = fadeOut(tween(140))
+            ) {
+                Column {
+                    Spacer(Modifier.height(10.dp))
+                    Box(
                         Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 3.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            hhmm(adjustedLeg.departSec),
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (adjustedLeg.delaySec >= LiveAdjust.MIN_DELAY_SEC) {
-                                Color(0xFFF59E0B)
-                            } else {
-                                MaterialTheme.colorScheme.onSurface
-                            },
-                            modifier = Modifier.width(48.dp)
-                        )
-                        when (leg.kind) {
-                            Raptor.LegKind.WALK -> Text(
-                                "🚶 Andar ${leg.walkMeters} m" +
-                                    (leg.toStop.takeIf { it >= 0 }
-                                        ?.let { " hasta ${data.stops[it].name}" }
-                                        ?: " hasta destino"),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.weight(1f)
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                                    .copy(alpha = 0.25f)
                             )
-                            Raptor.LegKind.RIDE -> {
-                                val route = data.routes[leg.routeIdx]
-                                LineBadge(
-                                    if (route.mode == RoutingData.MODE_BUS) route.shortName
-                                    else LineColors.normalize(route.shortName),
-                                    if (route.mode == RoutingData.MODE_BUS) "bus" else "metro",
-                                    gtfsRgb = route.colorRgb
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    "${data.stops[leg.fromStop].name} → " +
-                                        "${data.stops[leg.toStop].name}" +
-                                        if (leg.headsign.isNotBlank()) {
-                                            " · dir. ${leg.headsign}"
-                                        } else "",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-                        }
-                        Text(
-                            hhmm(adjustedLeg.arriveSec),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                    ) {
+                        Box(
+                            Modifier
+                                .fillMaxWidth(progress)
+                                .height(5.dp)
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(TranziColors.EtaGreen)
                         )
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        when {
+                            progressTarget >= 1f -> "Llegada prevista " +
+                                hhmm(adjusted.arriveSec)
+                            else -> "En curso · " +
+                                "${(progressTarget * 100).roundToInt()} % · " +
+                                "llegada ${hhmm(adjusted.arriveSec)}"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            // Passos ancorados sob o cabeçalho, com entrada animada.
+            AnimatedVisibility(
+                visible = selected,
+                enter = fadeIn(tween(200)) +
+                    slideInVertically(tween(240)) { -it / 6 },
+                exit = fadeOut(tween(140)) +
+                    slideOutVertically(tween(180)) { -it / 6 }
+            ) {
+                Column {
+                    adjusted.warnings.forEach { warning ->
+                        Spacer(Modifier.height(6.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                TranziIcons.Warning,
+                                contentDescription = null,
+                                tint = Color(0xFFF59E0B),
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                warning,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFFF59E0B)
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    adjusted.legs.forEachIndexed { index, adjustedLeg ->
+                        val leg = adjustedLeg.leg
+                        val isCurrent = nowSec in
+                            adjustedLeg.departSec until adjustedLeg.arriveSec
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .staggerIn(index)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(
+                                    if (isCurrent) {
+                                        TranziColors.EtaGreen.copy(alpha = 0.16f)
+                                    } else {
+                                        Color.Transparent
+                                    }
+                                )
+                                .padding(horizontal = 6.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                hhmm(adjustedLeg.departSec),
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (
+                                    adjustedLeg.delaySec >=
+                                    LiveAdjust.MIN_DELAY_SEC
+                                ) {
+                                    Color(0xFFF59E0B)
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                },
+                                modifier = Modifier.width(48.dp)
+                            )
+                            when (leg.kind) {
+                                Raptor.LegKind.WALK -> {
+                                    Icon(
+                                        TranziIcons.DirectionsWalk,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme
+                                            .onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        "Andar ${leg.walkMeters} m" +
+                                            (leg.toStop.takeIf { it >= 0 }
+                                                ?.let {
+                                                    " hasta ${data.stops[it].name}"
+                                                }
+                                                ?: " hasta destino"),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme
+                                            .onSurfaceVariant,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                Raptor.LegKind.RIDE -> {
+                                    val route = data.routes[leg.routeIdx]
+                                    LineBadge(
+                                        if (route.mode == RoutingData.MODE_BUS) {
+                                            route.shortName
+                                        } else {
+                                            LineColors.normalize(route.shortName)
+                                        },
+                                        if (route.mode == RoutingData.MODE_BUS) {
+                                            "bus"
+                                        } else {
+                                            "metro"
+                                        },
+                                        gtfsRgb = route.colorRgb
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        "${data.stops[leg.fromStop].name} → " +
+                                            "${data.stops[leg.toStop].name}" +
+                                            if (leg.headsign.isNotBlank()) {
+                                                " · dir. ${leg.headsign}"
+                                            } else "",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                            if (isCurrent) {
+                                LiveDot()
+                                Spacer(Modifier.width(6.dp))
+                            }
+                            Text(
+                                hhmm(adjustedLeg.arriveSec),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
             }

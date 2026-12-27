@@ -1,6 +1,5 @@
 package eu.ofab.tranzi.ui
 
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -24,7 +23,12 @@ import eu.ofab.tranzi.R
  * Lenguaje visual de la PWA (tranzi.of-ab.eu, static/css/style.css):
  * cristal oscuro azulado sobre #0f172a, borde blanco al 10 %, radio 20,
  * acento azul #3b82f6, rojo bus #ef4444, ETA verde #10b981 y fuente Outfit.
- * El modo claro replica las variables light de la misma hoja CSS.
+ *
+ * Tema único oscuro, siempre: los tiles del mapa llevan filtro oscuro
+ * fijo (como la PWA) y el widget/barras ya son oscuros; seguir el modo
+ * claro del sistema dejaba menús claros sobre mapa oscuro. El esquema
+ * claro queda definido por si algún día se hace el tema claro completo
+ * (tiles incluidos), pero hoy no se usa.
  */
 object TranziColors {
     val BgDark = Color(0xFF0F172A)
@@ -140,9 +144,16 @@ private val TranziTypography = Typography(
     labelSmall = TextStyle(fontFamily = Outfit, fontWeight = FontWeight.Medium, fontSize = 11.sp, lineHeight = 14.sp)
 )
 
+/**
+ * La app es siempre oscura (identidad vidro azul-escuro + mapa oscuro),
+ * independientemente del modo claro/oscuro del sistema. Los componentes
+ * que elegían cristal claro/oscuro consultan esto en vez del sistema.
+ */
+fun isTranziDarkTheme(): Boolean = true
+
 @Composable
 fun TranziTheme(content: @Composable () -> Unit) {
-    val colors = if (isSystemInDarkTheme()) DarkColors else LightColors
+    val colors = DarkColors
     MaterialTheme(
         colorScheme = colors,
         shapes = TranziShapes,

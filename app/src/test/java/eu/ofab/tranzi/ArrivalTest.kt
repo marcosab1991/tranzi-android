@@ -104,6 +104,15 @@ class ArrivalTest {
     }
 
     @Test
+    fun refreshBackoffOnError() {
+        // 30 s en éxito; en error sube a 60/120 s y se queda ahí.
+        assertEquals(30_000L, TranziApi.refreshDelayMs(0))
+        assertEquals(60_000L, TranziApi.refreshDelayMs(1))
+        assertEquals(120_000L, TranziApi.refreshDelayMs(2))
+        assertEquals(120_000L, TranziApi.refreshDelayMs(9))
+    }
+
+    @Test
     fun parseBusEtaXmlGeoportal() {
         // Formato del geoportal EMT que usa la PWA (parada 384, línea 62).
         val xml = """<estimacion><bus><linea>62</linea><destino>Benimàmet</destino><minutos>44</minutos></bus>""" +
